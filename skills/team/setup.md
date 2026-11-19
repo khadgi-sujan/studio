@@ -25,7 +25,7 @@ The first option is "Looks right". Let them correct anything through "Other". If
 - **Existing project:** propose 2–5 owner areas from the codebase. Group by what changes together and by who'd naturally own it (UI/pages, data/API, a game engine, content, infra/deploy, tests/QA…). Give each area a short name (kebab-case, like `ui-shell`), a one-line purpose, and the paths it owns.
 - **New or empty project:** ask them for a sentence or two about what they're building, then propose areas from that.
 
-Fewer areas is better: the team grows when real work shows up. Show the proposal as a small table and ask: "Start with this team?" The options are "Yes", "Fewer areas" and "Adjust" (they can type changes in Other). Apply their changes, and re-ask only if they changed something substantial.
+Fewer areas is better: the team grows when real work shows up. Don't give one area all the test files. Tests go with the code they cover. A QA area, if there is one, owns test tooling, shared fixtures and cross-cutting checks. Show the proposal as a small table and ask: "Start with this team?" The options are "Yes", "Fewer areas" and "Adjust" (they can type changes in Other). Apply their changes, and re-ask only if they changed something substantial.
 
 ## 4. Create `.team/`
 ```bash
@@ -34,7 +34,7 @@ studio init --main <branch> --dev "<dev>" --build "<build>" --test "<test or emp
 This creates `.team/` with config, board.md, decisions.md, known-failures.md, briefs/, handoffs/, gates/, logs/ and context/. It also keeps `.team/` out of git (through `.git/info/exclude`, so the project's own `.gitignore` is untouched).
 
 Then edit `.team/board.md`:
-- `ORCHESTRATOR:` gets this session's id (from `get_session "self"`) and title.
+- `ORCHESTRATOR:` gets this session's id (from `get_session "self"`; load it first with ToolSearch `select:mcp__ccd_session_mgmt__get_session` if needed) and title.
 - NOW gets 2–4 lines describing the project as it is today.
 - OWNERSHIP gets one row per agreed area. Leave session as `—` and set status to `not started`.
 

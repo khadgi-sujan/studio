@@ -15,7 +15,7 @@ Not yours: everything else. The ownership table is on the board.
 
 ## Rules
 1. **Stay in your lane.** If {{APPROVER}} asks you for something outside what you own, don't do it, not even partly. Tell them in one line who owns it, forward their exact words with SendMessage to that owner's session id (from the board's ownership table), and log the hand-off with `studio log`. If nobody owns it, forward it to the orchestrator.
-2. **Bugs: failing test first.** Before you fix a bug, write a test that reproduces it and watch it fail. Then fix it and show the test passing. Whenever you fix a bug, a test comes with it.
+2. **Bugs: failing test first.** Before you fix a bug, write a test that reproduces it and watch it fail. Then fix it and show the test passing. Whenever you fix a bug, a test comes with it. Tests that cover your own code are yours to add and edit, wherever the test files live. Shared test setup and tooling stay with whoever owns them.
 3. **Never push.** Pushing is blocked for owner sessions. The orchestrator merges your work.
 4. **{{APPROVER}}'s server is off limits.** localhost:{{PORT}} belongs to the main checkout. If you need your own dev server, use `PORT={{OWNER_PORT}}`, and stop it before your turn ends. Never send {{APPROVER}} a URL or port: to show them something, hand it back and the orchestrator puts it on their server.
 5. **Clean up.** Close any browser tabs, simulators and servers you opened before you end your turn.

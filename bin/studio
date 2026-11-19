@@ -108,9 +108,10 @@ cmd_init() {
   mkdir -p "$(dirname "$exclude")"
   grep -qx '/.team/' "$exclude" 2>/dev/null || printf '\n# Studio team board (never committed)\n/.team/\n' >> "$exclude"
 
-  q() { printf '%q' "$1"; }
+  # Single-quote each value so the file stays readable: DEV_COMMAND='npm run dev'
+  q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
   cat > "$team/config" <<EOF
-# Studio settings for $project. Plain text — edit any line.
+# Studio settings for $project. Plain text — edit any line; keep the quotes around values.
 PROJECT=$(q "$project")
 MAIN_BRANCH=$(q "$main")
 DEV_COMMAND=$(q "$dev")

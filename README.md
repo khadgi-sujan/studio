@@ -9,7 +9,7 @@ Studio is a way of building with Claude as a small team of sessions, packaged so
 
 ## How to use it
 
-Type these in the orchestrator session (the one you open in the project's main folder):
+Type these in the orchestrator session: a session **you open yourself** in the project's main folder, not one another session started. (The app only starts owners reliably from a session you opened.)
 
 | You type | What happens |
 |---|---|
