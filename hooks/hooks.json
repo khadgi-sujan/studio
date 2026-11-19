@@ -1,0 +1,33 @@
+{
+  "description": "Studio team guards: no pushes from owner threads, no dev-port use in threads, no committing .team/, quoted approval in merge messages, one push per go, and context-size nudges.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "bash", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/guard.sh"], "timeout": 15 }
+        ]
+      },
+      {
+        "matcher": "mcp__.*(navigate|preview_start|new_page).*",
+        "hooks": [
+          { "type": "command", "command": "bash", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/guard-url.sh"], "timeout": 10 }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "bash", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/context.sh", "nudge"], "timeout": 10 }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "bash", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/context.sh", "record"], "timeout": 10 }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,298 @@
+#!/usr/bin/env bash
+# studio — small helper for the Studio plugin. Claude runs it; the user never has to.
+# The plugin's bin/ folder is on Claude's PATH, so sessions just type `studio <cmd>`.
+#
+#   studio role [dir]        none | orchestrator | owner   (owner = inside a git worktree)
+#   studio root [dir]        the main checkout (where .team/ lives)
+#   studio init [flags]      create .team/ (used by /team setup)
+#   studio log <who> <text>  add a line to the board's event log (keeps the board short)
+#   studio head              refresh the board's HEAD line
+#   studio gate [--force]    build (+ tests) on the exact committed code; skips code that already passed
+#   studio dev restart|stop|status   the user's one dev server (orchestrator only)
+#   studio go "<quote>"      record the user's go for ONE push (the push hook uses it up)
+#   studio status            branches, gates, context sizes (used by /team status)
+set -uo pipefail
+
+die() { echo "studio: $*" >&2; exit 1; }
+
+studio_root() {
+  local dir="${1:-$PWD}" common
+  common=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+  case "$common" in
+    */.git) dirname "$common" ;;
+    *) git -C "$dir" rev-parse --show-toplevel 2>/dev/null ;;
+  esac
+}
+
+studio_role() {
+  local dir="${1:-$PWD}" root gd cd
+  root=$(studio_root "$dir") || { echo none; return; }
+  [ -f "$root/.team/config" ] || { echo none; return; }
+  gd=$(git -C "$dir" rev-parse --path-format=absolute --git-dir 2>/dev/null)
+  cd=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+  if [ "$gd" != "$cd" ]; then echo owner; else echo orchestrator; fi
+}
+
+load_config() {
+  ROOT=$(studio_root "$PWD") || die "not inside a git repository"
+  TEAM="$ROOT/.team"
+  [ -f "$TEAM/config" ] || die "no .team/config here — run /team setup first"
+  # shellcheck disable=SC1091
+  . "$TEAM/config"
+  : "${MAIN_BRANCH:=main}" "${DEV_PORT:=3000}" "${APPROVER:=the approver}"
+  : "${BUILD_COMMAND:=}" "${TEST_COMMAND:=}" "${DEV_COMMAND:=}" "${CLEAN_BEFORE_DEV:=}"
+  : "${LOG_KEEP:=40}"
+}
+
+now() { date '+%Y-%m-%d %H:%M'; }
+
+cmd_log() {
+  load_config
+  local who="${1:-?}"; shift || true
+  local text="$*"
+  [ -n "$text" ] || die "usage: studio log <who> <text>"
+  local board="$TEAM/board.md"
+  printf -- '- %s · %s · %s\n' "$(now)" "$who" "$text" >> "$board"
+  # Keep only the newest LOG_KEEP event lines on the board; older ones go to log-archive.md.
+  local start total
+  start=$(grep -n '^## EVENT LOG' "$board" | head -1 | cut -d: -f1)
+  [ -n "$start" ] || return 0
+  total=$(tail -n +"$((start+1))" "$board" | grep -c '^- ' || true)
+  if [ "$total" -gt "$LOG_KEEP" ]; then
+    local drop=$((total - LOG_KEEP)) tmp
+    tmp=$(mktemp)
+    head -n "$start" "$board" > "$tmp"
+    tail -n +"$((start+1))" "$board" | grep '^- ' | head -n "$drop" >> "$TEAM/log-archive.md"
+    tail -n +"$((start+1))" "$board" | grep '^- ' | tail -n "$LOG_KEEP" >> "$tmp"
+    mv "$tmp" "$board"
+  fi
+}
+
+cmd_head() {
+  load_config
+  local line
+  line="$(git -C "$ROOT" rev-parse --short "$MAIN_BRANCH") — $(git -C "$ROOT" log -1 --format='%s' "$MAIN_BRANCH") ($(now))"
+  local board="$TEAM/board.md" tmp
+  tmp=$(mktemp)
+  awk -v l="HEAD: \`$MAIN_BRANCH\` at $line" '/^HEAD: /{print l; next} {print}' "$board" > "$tmp" && mv "$tmp" "$board"
+  echo "HEAD: $MAIN_BRANCH at $line"
+}
+
+cmd_init() {
+  local root dev="" test="" build="" port="3000" approver="" main="" clean="" project=""
+  root=$(studio_root "$PWD") || die "not inside a git repository (run git init first)"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dev) dev="$2"; shift 2 ;;
+      --test) test="$2"; shift 2 ;;
+      --build) build="$2"; shift 2 ;;
+      --port) port="$2"; shift 2 ;;
+      --approver) approver="$2"; shift 2 ;;
+      --main) main="$2"; shift 2 ;;
+      --clean) clean="$2"; shift 2 ;;
+      --project) project="$2"; shift 2 ;;
+      *) die "unknown flag $1" ;;
+    esac
+  done
+  [ -n "$approver" ] || die "--approver is required"
+  [ -n "$main" ] || main=$(git -C "$root" symbolic-ref --short HEAD 2>/dev/null || echo main)
+  [ -n "$project" ] || project=$(basename "$root")
+  local team="$root/.team" tpl
+  tpl="$(cd "$(dirname "$0")/.." && pwd)/skills/team/templates"
+  [ -e "$team/config" ] && die ".team/config already exists — edit it instead of re-running init"
+  mkdir -p "$team"/{briefs,handoffs,gates,logs,context}
+
+  # Keep .team/ out of git without touching the project's own .gitignore.
+  local exclude
+  exclude="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)/info/exclude"
+  mkdir -p "$(dirname "$exclude")"
+  grep -qx '/.team/' "$exclude" 2>/dev/null || printf '\n# Studio team board (never committed)\n/.team/\n' >> "$exclude"
+
+  q() { printf '%q' "$1"; }
+  cat > "$team/config" <<EOF
+# Studio settings for $project. Plain text — edit any line.
+PROJECT=$(q "$project")
+MAIN_BRANCH=$(q "$main")
+DEV_COMMAND=$(q "$dev")
+DEV_PORT=$(q "$port")
+TEST_COMMAND=$(q "$test")
+BUILD_COMMAND=$(q "$build")
+# Run before starting the dev server again after a build (e.g. "rm -rf .next" for Next.js). Optional.
+CLEAN_BEFORE_DEV=$(q "$clean")
+# Whose quoted words approve merges and pushes.
+APPROVER=$(q "$approver")
+# When a session's context passes this many tokens, Studio nudges it to hand off to a fresh session.
+HANDOFF_AT=200000
+# How many event-log lines stay on the board (older ones move to log-archive.md).
+LOG_KEEP=40
+# Filled in at the first /team ship (how to check the deploy and what URL to smoke-test).
+DEPLOY_CHECK=''
+SMOKE_URL=''
+EOF
+  local sha subj
+  sha=$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo "none")
+  subj=$(git -C "$root" log -1 --format=%s 2>/dev/null || echo "no commits yet")
+  sed -e "s|{{PROJECT}}|$project|g" -e "s|{{MAIN}}|$main|g" -e "s|{{PORT}}|$port|g" \
+      -e "s|{{APPROVER}}|$approver|g" -e "s|{{HEAD}}|$sha — $subj ($(now))|g" \
+      "$tpl/board.md" > "$team/board.md"
+  sed -e "s|{{APPROVER}}|$approver|g" "$tpl/decisions.md" > "$team/decisions.md"
+  cp "$tpl/known-failures.md" "$team/known-failures.md"
+  : > "$team/log-archive.md"
+  (cd "$root" && "$0" log studio "team set up (main: $main, server: localhost:$port)")
+  echo "Created $team"
+}
+
+# Print the failing-test lines (stdin) that don't match any known failure in file $1.
+new_failures() {
+  local known="$1" line k hit
+  while IFS= read -r line; do
+    hit=0
+    while IFS= read -r k; do
+      k=${k#- }; k=${k%% — *}
+      if [ -n "$k" ] && printf '%s' "$line" | grep -Fq -- "$k"; then hit=1; break; fi
+    done < <(grep -E '^- ' "$known" 2>/dev/null)
+    [ "$hit" = 0 ] && printf '%s\n' "$line"
+  done
+  return 0
+}
+
+cmd_gate() {
+  load_config
+  local force=0 who
+  [ "${1:-}" = "--force" ] && force=1
+  who="$(studio_role "$PWD")@$(git rev-parse --abbrev-ref HEAD)"
+  if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+    die "uncommitted changes — commit first, so the gate checks exactly the code being handed over"
+  fi
+  local tree short pass
+  tree=$(git rev-parse 'HEAD^{tree}'); short=${tree:0:10}
+  pass="$TEAM/gates/$tree.pass"
+  if [ "$force" = 0 ] && [ -f "$pass" ]; then
+    echo "SKIP — this exact code already passed: $(head -1 "$pass")"
+    return 0
+  fi
+  [ -n "$BUILD_COMMAND" ] || die "no BUILD_COMMAND in .team/config"
+  local blog="$TEAM/logs/gate-$short-build.log" tlog="$TEAM/logs/gate-$short-test.log"
+  echo "Building ($BUILD_COMMAND)…"
+  if ! bash -c "$BUILD_COMMAND" > "$blog" 2>&1; then
+    echo "FAIL — build failed. Last lines (full log: $blog):"
+    tail -n 25 "$blog"
+    return 1
+  fi
+  echo "Build passed."
+  local note="build ok"
+  if [ -n "$TEST_COMMAND" ]; then
+    echo "Testing ($TEST_COMMAND)…"
+    if bash -c "$TEST_COMMAND" > "$tlog" 2>&1; then
+      note="build ok, tests ok"
+    else
+      # Compare failures with the known list: each non-comment line in known-failures.md
+      # (after "- ") is a piece of text that identifies a test already known to fail.
+      local known="$TEAM/known-failures.md" failing new
+      failing=$(grep -E '(^|[[:space:]])(FAIL|FAILED|✕|×|✗)([[:space:]]|$)|^[[:space:]]*not ok ' "$tlog" | sed -E 's/[[:space:]]+/ /g' | sort -u)
+      if [ -z "$failing" ]; then
+        echo "FAIL — the tests exited with an error but no failing test names were found. Last lines (full log: $tlog):"
+        tail -n 25 "$tlog"; return 1
+      fi
+      new=$(printf '%s\n' "$failing" | new_failures "$known")
+      if [ -n "$new" ]; then
+        echo "FAIL — new test failures (not in .team/known-failures.md). Full log: $tlog"
+        printf '%s\n' "$new" | head -n 30
+        return 1
+      fi
+      note="build ok, tests ok apart from known failures"
+    fi
+  fi
+  printf '%s · %s · %s · commit %s\n' "$note" "$who" "$(now)" "$(git rev-parse --short HEAD)" > "$pass"
+  echo "PASS — $note (recorded for this exact code, tree $short)"
+}
+
+port_pids() { lsof -ti tcp:"$DEV_PORT" -sTCP:LISTEN 2>/dev/null; }
+
+cmd_dev() {
+  load_config
+  [ "$(studio_role "$PWD")" = "orchestrator" ] || die "only the orchestrator runs the user's dev server (port $DEV_PORT)"
+  [ -n "$DEV_COMMAND" ] || die "no DEV_COMMAND in .team/config"
+  case "${1:-status}" in
+    stop)
+      port_pids | xargs kill -9 2>/dev/null; echo "Stopped localhost:$DEV_PORT" ;;
+    restart)
+      port_pids | xargs kill -9 2>/dev/null; sleep 1
+      [ -n "$CLEAN_BEFORE_DEV" ] && (cd "$ROOT" && bash -c "$CLEAN_BEFORE_DEV")
+      # Only the server goes to the background (not a wrapper shell), with every output in dev.log,
+      # so whoever ran `studio dev restart` gets control back right away.
+      ( cd "$ROOT" || exit 1; PORT="$DEV_PORT" nohup bash -c "$DEV_COMMAND" > "$TEAM/logs/dev.log" 2>&1 < /dev/null & ) > /dev/null 2>&1
+      local i
+      for i in $(seq 1 90); do
+        if port_pids >/dev/null; then echo "Running: http://localhost:$DEV_PORT (log: .team/logs/dev.log)"; return 0; fi
+        sleep 1
+      done
+      echo "Dev server did not start within 90s. Last lines of .team/logs/dev.log:"; tail -n 20 "$TEAM/logs/dev.log"; return 1 ;;
+    status)
+      if port_pids >/dev/null; then echo "Running: http://localhost:$DEV_PORT"; else echo "Not running (localhost:$DEV_PORT)"; fi ;;
+    *) die "usage: studio dev restart|stop|status" ;;
+  esac
+}
+
+cmd_go() {
+  load_config
+  local quote="$*"
+  [ -n "$quote" ] || die "usage: studio go '$APPROVER: \"<their exact words>\"'"
+  case "$quote" in *"$APPROVER"*\"*\"*) ;; *) die "the go must quote $APPROVER, like: $APPROVER: \"yes, push\"" ;; esac
+  printf '%s\n%s\n' "$quote" "$(now)" > "$TEAM/push-go"
+  echo "Recorded one push go. It is used up by the next git push."
+}
+
+human_age() {
+  local s=$(( $(date +%s) - $1 ))
+  if [ $s -lt 3600 ]; then echo "$((s/60))m"; elif [ $s -lt 86400 ]; then echo "$((s/3600))h"; else echo "$((s/86400))d"; fi
+}
+
+cmd_status() {
+  load_config
+  echo "HEAD: $(git -C "$ROOT" log -1 --format='%h %s (%cr)' "$MAIN_BRANCH")"
+  echo "$APPROVER's server: $(cd "$ROOT" && port_pids >/dev/null && echo "running on localhost:$DEV_PORT" || echo "not running")"
+  echo
+  echo "Recently merged:"
+  git -C "$ROOT" log "$MAIN_BRANCH" --merges -5 --format='  %h %s (%cr)' | cut -c1-160
+  echo
+  echo "Worktrees (owners):"
+  local wt="" br="" ctxfile
+  while IFS= read -r line; do
+    case "$line" in
+      "worktree "*) wt=${line#worktree } ;;
+      "branch "*) br=${line#branch refs/heads/} ;;
+      "")
+        if [ -n "$wt" ] && [ "$wt" != "$ROOT" ] && [ -n "$br" ]; then
+          local ahead behind last dirty tree gate ctx
+          ahead=$(git -C "$ROOT" rev-list --count "$MAIN_BRANCH..$br" 2>/dev/null || echo ?)
+          behind=$(git -C "$ROOT" rev-list --count "$br..$MAIN_BRANCH" 2>/dev/null || echo ?)
+          last=$(human_age "$(git -C "$ROOT" log -1 --format=%ct "$br")")
+          dirty=$([ -n "$(git -C "$wt" status --porcelain --untracked-files=no 2>/dev/null)" ] && echo ", uncommitted edits" || echo "")
+          tree=$(git -C "$ROOT" rev-parse "$br^{tree}")
+          gate=$([ -f "$TEAM/gates/$tree.pass" ] && echo "gate passed" || echo "no gate pass")
+          ctxfile="$TEAM/context/$(printf '%s' "$br" | tr '/' '_').tsv"
+          ctx=$([ -f "$ctxfile" ] && awk -F'\t' '{printf "%dk context, active %s", $1/1000, $2}' "$ctxfile" || echo "context unknown")
+          echo "  $br — $ahead to merge, $behind behind main, last commit $last ago$dirty; $gate; $ctx"
+        fi
+        wt=""; br="" ;;
+    esac
+  done < <(git -C "$ROOT" worktree list --porcelain; echo)
+  ctxfile="$TEAM/context/main.tsv"
+  [ -f "$ctxfile" ] && echo && awk -F'\t' '{printf "Orchestrator: %dk context, active %s\n", $1/1000, $2}' "$ctxfile"
+  return 0
+}
+
+sub="${1:-}"; shift || true
+case "$sub" in
+  role) studio_role "${1:-$PWD}" ;;
+  root) studio_root "${1:-$PWD}" || exit 1 ;;
+  init) cmd_init "$@" ;;
+  log) cmd_log "$@" ;;
+  head) cmd_head ;;
+  gate) cmd_gate "$@" ;;
+  dev) cmd_dev "$@" ;;
+  go) cmd_go "$@" ;;
+  status) cmd_status ;;
+  *) sed -n '2,15p' "$0"; exit 1 ;;
+esac

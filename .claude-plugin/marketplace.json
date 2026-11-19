@@ -1,0 +1,14 @@
+{
+  "name": "studio-local",
+  "owner": {
+    "name": "Sujan"
+  },
+  "description": "Personal Claude Code plugins",
+  "plugins": [
+    {
+      "name": "studio",
+      "source": "./",
+      "description": "Orchestrator + owner sessions with a private team board, merge gates and push guards."
+    }
+  ]
+}
