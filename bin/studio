@@ -121,8 +121,9 @@ BUILD_COMMAND=$(q "$build")
 CLEAN_BEFORE_DEV=$(q "$clean")
 # Whose quoted words approve merges and pushes.
 APPROVER=$(q "$approver")
-# When a session's context passes this many tokens, Studio nudges it to hand off to a fresh session.
-HANDOFF_AT=200000
+# When a session's context has grown this many tokens past its starting size, Studio nudges it to
+# hand off to a fresh session. (Sessions start big with many tools installed; only growth counts.)
+HANDOFF_AFTER=150000
 # How many event-log lines stay on the board (older ones move to log-archive.md).
 LOG_KEEP=40
 # Filled in at the first /team ship (how to check the deploy and what URL to smoke-test).
@@ -272,14 +273,14 @@ cmd_status() {
           tree=$(git -C "$ROOT" rev-parse "$br^{tree}")
           gate=$([ -f "$TEAM/gates/$tree.pass" ] && echo "gate passed" || echo "no gate pass")
           ctxfile="$TEAM/context/$(printf '%s' "$br" | tr '/' '_').tsv"
-          ctx=$([ -f "$ctxfile" ] && awk -F'\t' '{printf "%dk context, active %s", $1/1000, $2}' "$ctxfile" || echo "context unknown")
+          ctx=$([ -f "$ctxfile" ] && awk -F'\t' '{printf "%dk context (+%dk since start), active %s", $1/1000, $3/1000, $2}' "$ctxfile" || echo "context unknown")
           echo "  $br — $ahead to merge, $behind behind main, last commit $last ago$dirty; $gate; $ctx"
         fi
         wt=""; br="" ;;
     esac
   done < <(git -C "$ROOT" worktree list --porcelain; echo)
   ctxfile="$TEAM/context/main.tsv"
-  [ -f "$ctxfile" ] && echo && awk -F'\t' '{printf "Orchestrator: %dk context, active %s\n", $1/1000, $2}' "$ctxfile"
+  [ -f "$ctxfile" ] && echo && awk -F'\t' '{printf "Orchestrator: %dk context (+%dk since start), active %s\n", $1/1000, $3/1000, $2}' "$ctxfile"
   return 0
 }
 

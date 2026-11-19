@@ -36,11 +36,17 @@ Before the call, write a bold title line and one sentence. Then call `start_sess
 
 The model stays Opus (inherited). Don't pass `model`.
 
-If the app refuses the start (for example on a turn another session started), propose it with `initiation: "own_initiative"` and the same brief, so the user can start it with one click.
+**Make sure it really started.** A "Started session" reply isn't proof: in testing, the app once accepted a start and then never made the worktree. Right after the call:
+- `git worktree list` must show a new worktree on a `team-<area>` branch (the app adds its own prefix/suffix to the name), and
+- `get_session <id>` must show it running (or its first turn done), with its `cwd` in that worktree.
+
+If either is missing after about a minute, don't record the owner as working. Tell the user in one plain line that the app didn't start the owner, and ask if you should try again. Don't retry on your own.
+
+**If the app refuses the start.** It only lets a session start other sessions on the user's own turn, not on a turn woken by another session. In that case, propose it with `initiation: "own_initiative"` and the same brief. Tell the user one click on the card starts it, and record the owner as `proposed`, not `working`.
 
 **Terminal fallback (not built yet):** if `start_session` doesn't exist, you're in the terminal CLI. Stop and tell the user that Studio's `add` needs the desktop app for now. A later version will create the worktree with `git worktree add .claude/worktrees/<area> -b team-<area> <main>` and print the command to start `claude` there with the brief.
 
-## 4. Record it
+## 4. Record it (only once the checks above pass)
 - Update the area's OWNERSHIP row: set session to `<name> (<session id>)` and status to `working: <task, a few words>`.
 - Run `studio log orchestrator "started <area> owner: <task>"`.
 - Tell the user in one line, linking the session as `[<title>](#<session id>)`.

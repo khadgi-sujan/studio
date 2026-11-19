@@ -17,7 +17,7 @@ Group it like this, and skip empty groups:
 - **Ready to merge:** an owner branch with commits and a gate pass. Offer to merge.
 - **Stale:** an owner branch 20+ commits behind main, or an idle owner whose last commit is 2+ days old. If it has no unmerged work, propose retiring it.
 - **Waiting on you:** from the board, plus sessions waiting on their answer.
-- **Sessions:** your own context, and anyone over HANDOFF_AT (from config) or close to it. Flag yourself if you're over: then run `handoff`.
+- **Sessions:** your own context, and anyone whose growth since start (the `+…k` in `studio status`) is over HANDOFF_AFTER (from config) or close to it. Flag yourself if you're over: then run `handoff`.
 
 End with at most one question, if something needs their decision, like the next merge or a retirement.
 

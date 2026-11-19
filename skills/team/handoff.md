@@ -1,4 +1,4 @@
-# /team handoff (the orchestrator's context is big)
+# /team handoff (the orchestrator's context has grown big)
 
 Why: every time an owner finishes a turn, the app wakes the orchestrator, and each wake-up re-reads its whole context. On one real project, one orchestrator grew to 516k tokens, and that alone was most of the weekly limit. A fresh orchestrator with the board as its memory is far cheaper.
 

@@ -116,17 +116,19 @@ check "orchestrator restarts the dev server" 'printf "%s" "$out" | grep -q "Runn
 
 echo "context"
 TP="$T/t.jsonl"
-echo '{"type":"assistant","message":{"usage":{"input_tokens":4,"cache_read_input_tokens":250000,"cache_creation_input_tokens":1000}}}' > "$TP"
+echo '{"type":"assistant","message":{"usage":{"input_tokens":4,"cache_read_input_tokens":90000}}}' > "$TP"
+echo '{"type":"assistant","message":{"usage":{"input_tokens":4,"cache_read_input_tokens":250000,"cache_creation_input_tokens":1000}}}' >> "$TP"
 jq -n --arg d "$R" --arg t "$TP" '{cwd:$d, transcript_path:$t}' | bash "$PLUGIN/scripts/context.sh" record
 check "context recorded for orchestrator" 'grep -q "^251004" .team/context/main.tsv'
 n=$(jq -n --arg d "$R" --arg t "$TP" '{cwd:$d, transcript_path:$t}' | bash "$PLUGIN/scripts/context.sh" nudge)
 check "big orchestrator context gets a handoff nudge" 'printf "%s" "$n" | grep -q "handoff"'
 jq -n --arg d "$W" --arg t "$TP" '{cwd:$d, transcript_path:$t}' | bash "$PLUGIN/scripts/context.sh" record
-echo '{"type":"assistant","message":{"usage":{"input_tokens":4,"cache_read_input_tokens":5000}}}' > "$TP"
+echo '{"type":"assistant","message":{"usage":{"input_tokens":4,"cache_read_input_tokens":150000}}}' > "$TP"
+echo '{"type":"assistant","message":{"usage":{"input_tokens":4,"cache_read_input_tokens":200000}}}' >> "$TP"
 n=$(jq -n --arg d "$R" --arg t "$TP" '{cwd:$d, transcript_path:$t}' | bash "$PLUGIN/scripts/context.sh" nudge)
-check "small context gets no nudge" '[ -z "$n" ]'
+check "big starting size alone gets no nudge (only growth counts)" '[ -z "$n" ]'
 s=$("$STUDIO" status)
-check "status shows the owner branch with context" 'printf "%s" "$s" | grep -q "team-ui — .*251k context"'
+check "status shows the owner branch with context" 'printf "%s" "$s" | grep -q "team-ui — .*251k context (+161k since start)"'
 check "status shows the merge" 'printf "%s" "$s" | grep -q "Merge ui"'
 
 echo

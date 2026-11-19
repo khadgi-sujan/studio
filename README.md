@@ -48,11 +48,11 @@ The guards prevent accidents; they can't stop a determined session. A session co
 - **Owners report only when done or blocked.** A note that only says "still running" no longer wakes the orchestrator for nothing.
 - **No double testing.** When an owner passes the build and tests on exactly the code being merged, the merge reuses that result. Before a push, it always re-runs.
 - **One gate per batch.** Several merges are checked together.
-- **Fresh orchestrator when it gets big.** When the orchestrator's context passes 200k tokens, Studio nudges it to write a handoff note and start a fresh orchestrator. The board is the memory. (On one real project, the orchestrator reached 516k.)
+- **Fresh orchestrator when it gets big.** When the orchestrator's context has grown 150k tokens past where it started, Studio nudges it to write a handoff note and start a fresh orchestrator. The board is the memory. (On one real project, the orchestrator reached 516k.)
 - **Quiet owners retire.** An idle owner writes a handoff note, so a fresh one can pick up later.
 - **The board stays short.** It keeps the last 40 log lines; older ones move to `.team/log-archive.md`. (One real project's board grew to 740 KB, and every session re-read it before every task.)
 
-You can change the 200k limit (`HANDOFF_AT`) and anything else in `.team/config`.
+Studio counts growth, not total size. On a typical setup, a brand-new session already starts at around 100–150k tokens because of all the tools and plugins, and that part never goes away. You can change the limit (`HANDOFF_AFTER`) and anything else in `.team/config`.
 
 ## Where things live
 
