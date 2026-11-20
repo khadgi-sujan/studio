@@ -1,22 +1,52 @@
 #!/usr/bin/env bash
-# Studio context watcher.
-#   record  (Stop hook)             save this session's context size to .team/context/ for /team status
-#   nudge   (UserPromptSubmit hook) once a session has GROWN by HANDOFF_AFTER tokens since its first
-#           request, remind it to hand off to a fresh one. (Growth, not total: with many tools installed
-#           and plugins a brand-new session already starts at 100k+ tokens, and that part never shrinks.)
+# Studio context watcher. Long-lived sessions (orchestrator and owners) compact in place instead of
+# handing off to a new session. `studio init` / `studio upgrade` set the auto-compact window to
+# COMPACT_AT through the project's .claude/settings.local.json, and these hooks keep compaction safe:
+#   record       (Stop)                   save this session's context size to .team/context/ for /team status
+#   nudge        (UserPromptSubmit)       once, when the context gets near COMPACT_AT, remind the session to
+#                                         put everything on disk (board, handoff note) before it compacts
+#   precompact   (PreCompact)             tell the summary what it must keep (role, owners, questions, approvals)
+#   postcompact  (PostCompact)            save the summary to .team/context/ and count the compaction
+#   aftercompact (SessionStart: compact)  tell the compacted session to re-read the board before acting
 set -uo pipefail
 STUDIO="$(cd "$(dirname "$0")/.." && pwd)/bin/studio"
 mode="${1:-record}"
 input=$(cat)
 cwd=$(printf '%s' "$input" | jq -r '.cwd // empty')
 tp=$(printf '%s' "$input" | jq -r '.transcript_path // empty')
+sid=$(printf '%s' "$input" | jq -r '.session_id // empty')
 [ -n "$cwd" ] && [ -d "$cwd" ] || cwd=$PWD
 role=$("$STUDIO" role "$cwd")
 [ "$role" = "none" ] && exit 0
 root=$("$STUDIO" root "$cwd")
 # shellcheck disable=SC1091
 . "$root/.team/config"
-: "${HANDOFF_AFTER:=150000}"
+: "${COMPACT_AT:=270000}" "${APPROVER:=the approver}" "${PROJECT:=$(basename "$root")}"
+NOTE_BEFORE=40000   # how long before COMPACT_AT the one-time reminder comes
+
+# The window Claude Code really uses: settings `env` entries are written into Claude Code's process
+# environment, so hooks see them. Empty means this project hasn't run `studio upgrade` yet.
+to_tokens() {
+  case "$1" in
+    *[kK]) echo $(( ${1%[kK]} * 1000 )) ;;
+    *[mM]) echo $(( ${1%[mM]} * 1000000 )) ;;
+    ''|*[!0-9]*) echo "" ;;
+    *) echo "$1" ;;
+  esac
+}
+window=$(to_tokens "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-}")
+
+if [ "$role" = "orchestrator" ]; then
+  key=main; who=orchestrator; note="$root/.team/handoffs/orchestrator.md"; brief=""
+else
+  branch=$(git -C "$cwd" rev-parse --abbrev-ref HEAD 2>/dev/null)
+  key=$(printf '%s' "$branch" | tr '/' '_')
+  # claude/team-demo-c04fdc -> demo ; team-ui -> ui
+  who=$(printf '%s' "${branch##*/}" | sed -E 's/^team-//; s/-[0-9a-f]{6}$//')
+  note="$root/.team/handoffs/$who.md"; brief="$root/.team/briefs/$who.md"
+fi
+ctxdir="$root/.team/context"; mkdir -p "$ctxdir"
+flag="$ctxdir/$key.nudged"
 
 usage_sum='select(.isSidechain != true) | .message.usage? // empty
   | ((.input_tokens // 0) + (.cache_read_input_tokens // 0) + (.cache_creation_input_tokens // 0))'
@@ -27,23 +57,83 @@ if [ -n "$tp" ] && [ -f "$tp" ]; then
 fi
 tokens=${tokens:-0}; start=${start:-0}
 grown=$((tokens - start))
+at=${window:-$COMPACT_AT}
 
-if [ "$role" = "orchestrator" ]; then key=main; else key=$(git -C "$cwd" rev-parse --abbrev-ref HEAD 2>/dev/null | tr '/' '_'); fi
+reread() {
+  if [ "$role" = "orchestrator" ]; then
+    echo "re-read $root/.team/board.md, $root/.team/decisions.md and your handoff note $note before acting"
+  else
+    echo "re-read $root/.team/board.md, $root/.team/decisions.md, your brief $brief and your handoff note $note before acting"
+  fi
+}
 
 case "$mode" in
   record)
-    mkdir -p "$root/.team/context"
-    printf '%s\t%s\t%s\n' "$tokens" "$(date '+%Y-%m-%d %H:%M')" "$grown" > "$root/.team/context/$key.tsv"
+    printf '%s\t%s\t%s\n' "$tokens" "$(date '+%Y-%m-%d %H:%M')" "$grown" > "$ctxdir/$key.tsv"
+    # Below the reminder line again (it compacted): the next approach gets a fresh reminder.
+    [ "$tokens" -lt $((at - NOTE_BEFORE)) ] 2>/dev/null && rm -f "$flag"
     ;;
+
   nudge)
-    [ "$grown" -gt "$HANDOFF_AFTER" ] 2>/dev/null || exit 0
-    k=$((tokens / 1000)); g=$((grown / 1000)); lim=$((HANDOFF_AFTER / 1000))
-    if [ "$role" = "orchestrator" ]; then
-      msg="Studio: this orchestrator session's context is ${k}k tokens, ${g}k more than when it started (limit: ${lim}k of growth). Every wake-up re-reads all of it, which is what burns the weekly limit. After the current step, follow the handoff steps in the /team skill (handoff.md): write .team/handoffs/orchestrator-<date>.md, start a fresh orchestrator, then tell the user in one line."
+    [ "$tokens" -ge $((at - NOTE_BEFORE)) ] 2>/dev/null || exit 0
+    [ -n "$sid" ] && [ "$(cat "$flag" 2>/dev/null)" = "$sid" ] && exit 0
+    printf '%s' "$sid" > "$flag"
+    k=$((tokens / 1000)); lim=$((at / 1000))
+    if [ -z "$window" ]; then
+      if [ "$role" = "orchestrator" ]; then
+        msg="Studio: this session's context is ${k}k tokens, but this project's auto-compact window isn't set yet, so it will keep growing. Run \`studio upgrade\` in the main checkout (it sets the window to COMPACT_AT, ${lim}k), then tell $APPROVER in one line that sessions now compact in place."
+      else
+        msg="Studio: this session's context is ${k}k tokens and this project's auto-compact window isn't set yet. Add one line to your next report: 'orchestrator: please run studio upgrade'. Keep your handoff note current meanwhile (\`studio note $who\`)."
+      fi
+    elif [ "$role" = "orchestrator" ]; then
+      msg="Studio: this session's context is ${k}k tokens. It will compact automatically at ${lim}k and carry on in this same session (no new orchestrator). Before then, after the current step: make sure .team/board.md is true (NOW, OWNERSHIP with session ids, WAITING ON with $APPROVER's open questions word for word), put lasting decisions in .team/decisions.md, and update .team/handoffs/orchestrator.md (in-flight owners, their quoted approvals that still apply, gotchas), so nothing lives only in this conversation. If $APPROVER wants it sooner, they can type /compact."
     else
-      msg="Studio: this owner session's context is ${k}k tokens, ${g}k more than when it started (limit: ${lim}k of growth). Finish the current piece, write .team/handoffs/<your area>.md (what you own, where things stand, open threads), and end your turn with a first line of 'RETIRE: handoff written' so the orchestrator can start a fresh owner."
+      msg="Studio: this session's context is ${k}k tokens. It will compact automatically at ${lim}k and you carry on in this same session (don't retire for this). Before then, after the current piece: commit, and update your handoff note with \`studio note $who\` (what you own, where things stand, open threads, $APPROVER's open questions and approvals word for word, gotchas), so nothing lives only in this conversation."
     fi
     jq -n --arg c "$msg" '{hookSpecificOutput:{hookEventName:"UserPromptSubmit",additionalContext:$c}}'
+    ;;
+
+  precompact)
+    # Plain stdout becomes instructions for the compaction summary (kept well under 10,000 chars).
+    if [ "$role" = "orchestrator" ]; then
+      cat <<EOF
+Studio: this is the ORCHESTRATOR session of the Studio team for $PROJECT (main checkout: $root). It keeps going after this summary, so the summary is its memory. Keep:
+- Its role: the Studio orchestrator. It briefs owner sessions, merges their finished work, keeps .team/board.md true and $APPROVER's dev server current, does no feature work, and never pushes without $APPROVER's fresh go.
+- Every owner in flight: area, session id, current task, last report (DONE <sha> / BLOCKED / working), and commits waiting to merge.
+- Every open question to $APPROVER, word for word, and which ones they have answered.
+- Every approval $APPROVER gave in this conversation, quoted word for word, with what it covers and whether it was used up (a push go covers one push).
+- Anything decided or promised that isn't yet in .team/board.md or .team/decisions.md.
+- Gotchas learned in this session.
+Drop file contents, tool output and finished back-and-forth.
+End the summary with: "After compacting, $(reread)."
+EOF
+      own=$(awk '/^## OWNERSHIP/{f=1; next} /^## /{f=0} f && /^\|/' "$root/.team/board.md" 2>/dev/null | head -c 3000)
+      [ -n "$own" ] && printf '\nFor reference, the board'"'"'s ownership table right now:\n%s\n' "$own"
+    else
+      cat <<EOF
+Studio: this is the $who OWNER session of the Studio team for $PROJECT (worktree: $cwd, branch: ${branch:-?}). It keeps going after this summary, so the summary is its memory. Keep:
+- Its role: owner of the "$who" area only (paths are in its brief). It never pushes, never uses $APPROVER's dev port, and reports to the orchestrator with DONE / BLOCKED.
+- The task in hand: $APPROVER's words for it quoted, what's done (commit shas, gate results), what's left, and the next step.
+- Every open question to $APPROVER, word for word, and every approval they gave, quoted word for word.
+- Messages from other sessions still to act on (who sent them, session id, what they asked).
+- Gotchas learned in this session.
+Drop file contents, tool output and finished back-and-forth.
+End the summary with: "After compacting, $(reread)."
+EOF
+    fi
+    ;;
+
+  postcompact)
+    printf '%s' "$input" | jq -r '.compact_summary // empty' > "$ctxdir/$key-summary.md"
+    printf '%s\t%s\n' "$(date '+%Y-%m-%d %H:%M')" "$(printf '%s' "$input" | jq -r '.trigger // "?"')" >> "$ctxdir/$key.compactions"
+    rm -f "$flag"
+    ;;
+
+  aftercompact)
+    rm -f "$flag"
+    if [ "$role" = "orchestrator" ]; then r="the Studio orchestrator for $PROJECT"; else r="the $who owner on $PROJECT"; fi
+    msg="Studio: this session was just compacted. You are still $r, in the same session. Before doing anything else, $(reread). The board and those files win over the summary wherever they disagree. (The summary is also saved at $ctxdir/$key-summary.md.)"
+    jq -n --arg c "$msg" '{hookSpecificOutput:{hookEventName:"SessionStart",additionalContext:$c}}'
     ;;
 esac
 exit 0

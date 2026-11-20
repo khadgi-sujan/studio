@@ -17,11 +17,13 @@ Group it like this, and skip empty groups:
 - **Ready to merge:** an owner branch with commits and a gate pass. Offer to merge.
 - **Stale:** an owner branch 20+ commits behind main, or an idle owner whose last commit is 2+ days old. If it has no unmerged work, propose retiring it.
 - **Waiting on you:** from the board, plus sessions waiting on their answer.
-- **Sessions:** your own context, and anyone whose growth since start (the `+…k` in `studio status`) is over HANDOFF_AFTER (from config) or close to it. Flag yourself if you're over: then run `handoff`.
+- **Sessions:** your own context, and anyone close to `COMPACT_AT` (`studio status` shows the window, and how often each session has compacted). That's information, not a to-do: sessions compact in place. If `studio status` says compaction isn't set up, run `upgrade`.
 
 End with at most one question, if something needs their decision, like the next merge or a retirement.
 
 ## Retiring a quiet owner (only after the user says yes)
+Retiring is for an owner whose area is done or that has sat idle for days, never for a big context.
+
 1. SendMessage the owner: "Please retire: write your handoff note and end with RETIRE." When it reports RETIRE, check that `.team/handoffs/<area>.md` exists.
 2. Set its OWNERSHIP status to `retired (handoff: .team/handoffs/<area>.md)` and run `studio log`.
 3. Offer to archive the session (`archive_session`), and only archive it on their yes. A later `/team add <area>` starts a fresh owner from the note.

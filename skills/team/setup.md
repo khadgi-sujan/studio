@@ -2,7 +2,7 @@
 
 Goal: a `.team/` folder for this project, plus a team of owner areas that the user agreed to. Ask **one question at a time**, in plain language. Propose first, then let them adjust.
 
-If `.team/config` already exists, say so and run `status` instead. Setup runs once per project, and the team grows later with `/team add`.
+If `.team/config` already exists, say so and run `status` instead. Setup runs once per project, and the team grows later with `/team add`. If that config still has `HANDOFF_AFTER` (made by an older Studio), run `upgrade.md` first.
 
 ## 1. Look before asking
 - Make sure this is a git repo with at least one commit. If it isn't, ask the user whether to run `git init` and make a first commit.
@@ -32,6 +32,8 @@ Fewer areas is better: the team grows when real work shows up. Don't give one ar
 studio init --main <branch> --dev "<dev>" --build "<build>" --test "<test or empty>" --port <port> --approver "<name>" --clean "<clean or empty>"
 ```
 This creates `.team/` with config, board.md, decisions.md, known-failures.md, briefs/, handoffs/, gates/, logs/ and context/. It also keeps `.team/` out of git (through `.git/info/exclude`, so the project's own `.gitignore` is untouched).
+
+It also sets the auto-compact window: `COMPACT_AT=270000` in the config, written to the main checkout's `.claude/settings.local.json` (also kept out of git). From then on, every session in this project, owners included, summarizes itself and carries on at 270k instead of handing off. To change it, edit `COMPACT_AT` and run `studio upgrade`.
 
 Then edit `.team/board.md`:
 - `ORCHESTRATOR:` gets this session's id (from `get_session "self"`; load it first with ToolSearch `select:mcp__ccd_session_mgmt__get_session` if needed) and title.

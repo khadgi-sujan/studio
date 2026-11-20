@@ -1,7 +1,7 @@
 ---
 name: team
-description: Studio's team workflow for the orchestrator session. One orchestrator session plus owner sessions in their own worktrees, sharing a private board in .team/. Actions are setup, add <area>, merge <commit>, status, ship and handoff. Use it when the user types /team, when an owner session reports DONE, BLOCKED or RETIRE, or when the orchestrator needs to merge, check on the team, ship, or hand off.
-argument-hint: "setup | add <area> | merge <commit> | status | ship | handoff"
+description: Studio's team workflow for the orchestrator session. One orchestrator session plus owner sessions in their own worktrees, sharing a private board in .team/. Actions are setup, add <area>, merge <commit>, status, ship, handoff and upgrade. Use it when the user types /team, when an owner session reports DONE, BLOCKED or RETIRE, or when the orchestrator needs to merge, check on the team, ship, keep its memory on disk before compacting, or upgrade an older .team/.
+argument-hint: "setup | add <area> | merge <commit> | status | ship | handoff | upgrade"
 arguments: [action, target]
 ---
 
@@ -20,7 +20,8 @@ Run the action below by reading its file from this skill's base directory (shown
 | `merge <commit>` (or several commits) | `merge.md` |
 | `status` | `status.md` |
 | `ship` | `ship.md` |
-| `handoff` (your context is big) | `handoff.md` |
+| `handoff` (compacting in place; moving to a new session only as a fallback) | `handoff.md` |
+| `upgrade` (a `.team/` made by an older Studio) | `upgrade.md` |
 
 If no action was given, run `status`.
 
@@ -40,9 +41,9 @@ Everything runs on Opus, so the savings come from not wasting turns:
 - **Owners report only when done, blocked or retiring.** When a woken turn brings a note that isn't one of those (DONE / BLOCKED / RETIRE), do nothing and end the turn in one line.
 - **Don't re-run gates.** `studio gate` skips code that already passed. Gate once after a batch of merges, not after each one. Always run `studio gate --force` before a push.
 - **Don't poll.** No "are you done?" messages, and no repeated status checks. The app wakes you when an owner finishes a turn.
-- **Hand off when big.** When Studio says your context is past the limit, run `handoff`.
-- **Retire quiet owners.** If an owner has no unmerged work and has been idle for a couple of days, propose retiring it (it writes a handoff note first).
+- **Compact in place, don't hand off.** Sessions summarize themselves and carry on at `COMPACT_AT` (270k by default). Keep the board and `.team/handoffs/orchestrator.md` current, so nothing lives only in the conversation (see `handoff.md`). After a compaction, re-read them before acting. Moving to a new orchestrator session is a fallback, only when the user asks or this session is broken.
+- **Retire quiet owners, not big ones.** An owner never retires because its context is big: it compacts. Propose retiring an owner only when its area is done, or it has no unmerged work and has been idle for a couple of days (it writes a handoff note first).
 - **Use subagents for wide reading.** If you need to read across many files, have a subagent do it and bring back only the conclusion.
 
 ## Helper
-`studio` is on the PATH (from this plugin's `bin/`). It has these commands: `role`, `root`, `init`, `log`, `head`, `gate [--force]`, `dev restart|stop|status`, `go "<quote>"` and `status`. Run `studio` alone to see what each one does.
+`studio` is on the PATH (from this plugin's `bin/`). It has these commands: `role`, `root`, `init`, `upgrade`, `note <name>`, `log`, `head`, `gate [--force]`, `dev restart|stop|status`, `go "<quote>"` and `status`. Run `studio` alone to see what each one does.

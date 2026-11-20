@@ -4,7 +4,9 @@
 #
 #   studio role [dir]        none | orchestrator | owner   (owner = inside a git worktree)
 #   studio root [dir]        the main checkout (where .team/ lives)
-#   studio init [flags]      create .team/ (used by /team setup)
+#   studio init [flags]      create .team/ and set the auto-compact window (used by /team setup)
+#   studio upgrade           bring an older .team/ up to date (compaction in place); safe to re-run
+#   studio note <name>       save stdin as .team/handoffs/<name>.md (owners can't edit the main checkout)
 #   studio log <who> <text>  add a line to the board's event log (keeps the board short)
 #   studio head              refresh the board's HEAD line
 #   studio gate [--force]    build (+ tests) on the exact committed code; skips code that already passed
@@ -41,7 +43,40 @@ load_config() {
   . "$TEAM/config"
   : "${MAIN_BRANCH:=main}" "${DEV_PORT:=3000}" "${APPROVER:=the approver}"
   : "${BUILD_COMMAND:=}" "${TEST_COMMAND:=}" "${DEV_COMMAND:=}" "${CLEAN_BEFORE_DEV:=}"
-  : "${LOG_KEEP:=40}"
+  : "${LOG_KEEP:=40}" "${COMPACT_AT:=270000}"
+}
+
+# Keep a path out of git through .git/info/exclude, without touching the project's .gitignore.
+exclude_path() { # exclude_path <root> <pattern> <comment>
+  local exclude
+  exclude="$(git -C "$1" rev-parse --path-format=absolute --git-common-dir)/info/exclude"
+  mkdir -p "$(dirname "$exclude")"
+  grep -qxF "$2" "$exclude" 2>/dev/null || printf '\n# %s\n%s\n' "$3" "$2" >> "$exclude"
+}
+
+# Sessions compact in place at COMPACT_AT tokens. The window is set for this project only, in the
+# main checkout's .claude/settings.local.json (never committed). Desktop-app worktree sessions read
+# project settings from the main checkout's root, so owners get it too. Running sessions pick up the
+# change as soon as the file is saved.
+set_compact_window() { # set_compact_window <root> <tokens>
+  local root="$1" at="$2" f="$1/.claude/settings.local.json" tmp
+  case "$at" in ''|*[!0-9]*) die "COMPACT_AT must be a plain token count, like 270000" ;; esac
+  [ "$at" -ge 100000 ] || die "COMPACT_AT must be at least 100000 (Claude Code's minimum)"
+  mkdir -p "$root/.claude"
+  [ -s "$f" ] || echo '{}' > "$f"
+  jq empty "$f" 2>/dev/null || die "$f isn't valid JSON. Fix it by hand, then run studio upgrade again."
+  tmp=$(mktemp)
+  jq --arg v "$at" '.env = ((.env // {}) + {CLAUDE_CODE_AUTO_COMPACT_WINDOW: $v})' "$f" > "$tmp" && cat "$tmp" > "$f"
+  rm -f "$tmp"
+  if git -C "$root" ls-files --error-unmatch .claude/settings.local.json >/dev/null 2>&1; then
+    echo "studio: note: .claude/settings.local.json is tracked by git in this project, so this change shows up in git status" >&2
+  elif ! git -C "$root" check-ignore -q .claude/settings.local.json; then
+    exclude_path "$root" /.claude/settings.local.json "Claude Code local settings (Studio sets the auto-compact window here)"
+  fi
+}
+
+compact_window_now() { # what the project's local settings say, or empty
+  jq -r '.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW // empty' "$1/.claude/settings.local.json" 2>/dev/null
 }
 
 now() { date '+%Y-%m-%d %H:%M'; }
@@ -103,10 +138,7 @@ cmd_init() {
   mkdir -p "$team"/{briefs,handoffs,gates,logs,context}
 
   # Keep .team/ out of git without touching the project's own .gitignore.
-  local exclude
-  exclude="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)/info/exclude"
-  mkdir -p "$(dirname "$exclude")"
-  grep -qx '/.team/' "$exclude" 2>/dev/null || printf '\n# Studio team board (never committed)\n/.team/\n' >> "$exclude"
+  exclude_path "$root" /.team/ "Studio team board (never committed)"
 
   # Single-quote each value so the file stays readable: DEV_COMMAND='npm run dev'
   q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
@@ -122,9 +154,9 @@ BUILD_COMMAND=$(q "$build")
 CLEAN_BEFORE_DEV=$(q "$clean")
 # Whose quoted words approve merges and pushes.
 APPROVER=$(q "$approver")
-# When a session's context has grown this many tokens past its starting size, Studio nudges it to
-# hand off to a fresh session. (Sessions start big with many tools installed; only growth counts.)
-HANDOFF_AFTER=150000
+# Sessions compact in place (summarize and carry on) when their context reaches this many tokens.
+# Sessions start around 115k with many tools installed. After changing it, run: studio upgrade
+COMPACT_AT=270000
 # How many event-log lines stay on the board (older ones move to log-archive.md).
 LOG_KEEP=40
 # Filled in at the first /team ship (how to check the deploy and what URL to smoke-test).
@@ -140,6 +172,7 @@ EOF
   sed -e "s|{{APPROVER}}|$approver|g" "$tpl/decisions.md" > "$team/decisions.md"
   cp "$tpl/known-failures.md" "$team/known-failures.md"
   : > "$team/log-archive.md"
+  set_compact_window "$root" 270000
   (cd "$root" && "$0" log studio "team set up (main: $main, server: localhost:$port)")
   echo "Created $team"
 }
@@ -209,6 +242,45 @@ cmd_gate() {
   echo "PASS — $note (recorded for this exact code, tree $short)"
 }
 
+cmd_upgrade() {
+  load_config
+  local cfg="$TEAM/config" tmp
+  if ! grep -q '^COMPACT_AT=' "$cfg"; then
+    # Swap the old HANDOFF_AFTER lines (and their comment) for COMPACT_AT, in the same place.
+    tmp=$(mktemp)
+    awk '
+      function block() {
+        print "# Sessions compact in place (summarize and carry on) when their context reaches this many tokens."
+        print "# Sessions start around 115k with many tools installed. After changing it, run: studio upgrade"
+        print "COMPACT_AT=270000"; done = 1
+      }
+      /^# When a session.s context has grown/ || /^# hand off to a fresh session/ { next }
+      /^HANDOFF_AFTER=/ { block(); next }
+      { print }
+      END { if (!done) block() }' "$cfg" > "$tmp" && cat "$tmp" > "$cfg"
+    rm -f "$tmp"
+    COMPACT_AT=270000
+    echo "Config: replaced HANDOFF_AFTER (hand off to a new session) with COMPACT_AT=$COMPACT_AT (compact in place)."
+  fi
+  mkdir -p "$TEAM"/{briefs,handoffs,gates,logs,context}
+  set_compact_window "$ROOT" "$COMPACT_AT"
+  echo "Auto-compact window: $COMPACT_AT tokens, in $ROOT/.claude/settings.local.json (this project only)."
+  echo "Running sessions pick up the window now. The compaction hooks come with the Studio plugin update."
+  "$0" log studio "sessions now compact in place at $((COMPACT_AT / 1000))k" >/dev/null
+}
+
+cmd_note() {
+  load_config
+  local name="${1:-}" f
+  case "$name" in ''|*/*|.*) die "usage: studio note <area or orchestrator> <<'EOF' … EOF" ;; esac
+  [ -t 0 ] && die "pipe the note in, like: studio note $name <<'EOF' … EOF"
+  f="$TEAM/handoffs/$name.md"
+  mkdir -p "$TEAM/handoffs"
+  cat > "$f"
+  [ -s "$f" ] || die "the note was empty"
+  echo "Saved $f ($(wc -l < "$f" | tr -d ' ') lines)"
+}
+
 port_pids() { lsof -ti tcp:"$DEV_PORT" -sTCP:LISTEN 2>/dev/null; }
 
 cmd_dev() {
@@ -250,6 +322,14 @@ human_age() {
   if [ $s -lt 3600 ]; then echo "$((s/60))m"; elif [ $s -lt 86400 ]; then echo "$((s/3600))h"; else echo "$((s/86400))d"; fi
 }
 
+ctx_line() { # ctx_line <branch or main>: "251k context, active <time>, compacted 2x"
+  local key f n
+  key=$(printf '%s' "$1" | tr '/' '_'); f="$TEAM/context/$key.tsv"
+  [ -f "$f" ] || { echo "context unknown"; return; }
+  n=$(grep -c . "$TEAM/context/$key.compactions" 2>/dev/null || true)
+  awk -F'\t' -v n="${n:-0}" '{printf "%dk context, active %s", $1/1000, $2; if (n > 0) printf ", compacted %dx", n}' "$f"
+}
+
 cmd_status() {
   load_config
   echo "HEAD: $(git -C "$ROOT" log -1 --format='%h %s (%cr)' "$MAIN_BRANCH")"
@@ -274,14 +354,20 @@ cmd_status() {
           tree=$(git -C "$ROOT" rev-parse "$br^{tree}")
           gate=$([ -f "$TEAM/gates/$tree.pass" ] && echo "gate passed" || echo "no gate pass")
           ctxfile="$TEAM/context/$(printf '%s' "$br" | tr '/' '_').tsv"
-          ctx=$([ -f "$ctxfile" ] && awk -F'\t' '{printf "%dk context (+%dk since start), active %s", $1/1000, $3/1000, $2}' "$ctxfile" || echo "context unknown")
+          ctx=$(ctx_line "$br")
           echo "  $br — $ahead to merge, $behind behind main, last commit $last ago$dirty; $gate; $ctx"
         fi
         wt=""; br="" ;;
     esac
   done < <(git -C "$ROOT" worktree list --porcelain; echo)
-  ctxfile="$TEAM/context/main.tsv"
-  [ -f "$ctxfile" ] && echo && awk -F'\t' '{printf "Orchestrator: %dk context (+%dk since start), active %s\n", $1/1000, $3/1000, $2}' "$ctxfile"
+  [ -f "$TEAM/context/main.tsv" ] && echo && echo "Orchestrator: $(ctx_line main)"
+  echo
+  local win; win=$(compact_window_now "$ROOT")
+  if [ -n "$win" ]; then
+    echo "Sessions compact in place at $((win / 1000))k tokens (COMPACT_AT). Their size drops back after each compaction."
+  else
+    echo "Compaction isn't set up in this project yet: run \`studio upgrade\` in the main checkout."
+  fi
   return 0
 }
 
@@ -290,11 +376,13 @@ case "$sub" in
   role) studio_role "${1:-$PWD}" ;;
   root) studio_root "${1:-$PWD}" || exit 1 ;;
   init) cmd_init "$@" ;;
+  upgrade) cmd_upgrade ;;
+  note) cmd_note "$@" ;;
   log) cmd_log "$@" ;;
   head) cmd_head ;;
   gate) cmd_gate "$@" ;;
   dev) cmd_dev "$@" ;;
   go) cmd_go "$@" ;;
   status) cmd_status ;;
-  *) sed -n '2,15p' "$0"; exit 1 ;;
+  *) sed -n '2,17p' "$0"; exit 1 ;;
 esac

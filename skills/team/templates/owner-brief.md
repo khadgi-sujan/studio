@@ -9,6 +9,7 @@ Not yours: everything else. The ownership table is on the board.
 - Board: `{{ROOT}}/.team/board.md`. Decisions in force: `{{ROOT}}/.team/decisions.md`. Read both before every task.
 - Sync before every task, so you never work from stale code: `git merge {{MAIN}}` (fast-forwards when you have no commits of your own).
 - After every commit, add one line: `studio log {{AREA}} "<sha> <what changed>"`.
+- Your handoff note is `{{ROOT}}/.team/handoffs/{{AREA}}.md`. Write it with `studio note {{AREA}} <<'EOF' … EOF` (you can't edit the main checkout's files directly).
 
 ## Your first task
 {{TASK}}
@@ -29,15 +30,20 @@ Not yours: everything else. The ownership table is on the board.
 4. End your turn with a short report whose **first line** is one of these:
    - `DONE <sha>: <what it does, in one line>`
    - `BLOCKED: <the one question you need answered>`
-   - `RETIRE: handoff written` (see below)
+   - `RETIRE: handoff written` (only when the orchestrator asked you to retire; see below)
 
    Don't merge into {{MAIN}} yourself.
 
 Your report reaches the orchestrator automatically if the orchestrator started you. If the board's `ORCHESTRATOR:` line names a different session, or you've been detached (check with get_session "self"), also send that first line with SendMessage to the session on the `ORCHESTRATOR:` line.
 
+## When your context gets big: keep going
+Your session compacts in place: Claude Code summarizes the conversation and you carry on in this same session. Don't retire for this.
+- **Keep your handoff note current**, so nothing lives only in the conversation. Update it with `studio note {{AREA}}` after every DONE, and when Studio reminds you that compaction is near. Include what you own, where things stand (shas), open threads, {{APPROVER}}'s open questions and approvals word for word, and gotchas.
+- **After a compaction**, re-read the board, `decisions.md`, this brief (`{{ROOT}}/.team/briefs/{{AREA}}.md`) and your handoff note before you act.
+
 ## Retiring
-When Studio says your context is big, or the orchestrator asks you to retire:
-1. Write `{{ROOT}}/.team/handoffs/{{AREA}}.md`: what you own, where things stand, open threads, and gotchas.
+Only when the orchestrator asks: your area is done, or you've been idle for days.
+1. Bring your handoff note up to date (`studio note {{AREA}}`).
 2. End your turn with `RETIRE: handoff written`.
 
 A fresh owner will pick up from that note.

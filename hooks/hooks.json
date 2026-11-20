@@ -1,5 +1,5 @@
 {
-  "description": "Studio team guards: no pushes from owner threads, no dev-port use in threads, no committing .team/, quoted approval in merge messages, one push per go, and context-size nudges.",
+  "description": "Studio team guards: no pushes from owner threads, no dev-port use in threads, no committing .team/, quoted approval in merge messages, one push per go; and compaction in place: a context-size reminder, summary instructions before compacting, and a re-read of the board after.",
   "hooks": {
     "PreToolUse": [
       {
@@ -26,6 +26,28 @@
       {
         "hooks": [
           { "type": "command", "command": "bash", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/context.sh", "record"], "timeout": 10 }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          { "type": "command", "command": "bash", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/context.sh", "precompact"], "timeout": 10 }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "hooks": [
+          { "type": "command", "command": "bash", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/context.sh", "postcompact"], "timeout": 10 }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          { "type": "command", "command": "bash", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/context.sh", "aftercompact"], "timeout": 10 }
         ]
       }
     ]

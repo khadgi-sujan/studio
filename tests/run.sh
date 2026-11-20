@@ -114,21 +114,71 @@ out=$("$STUDIO" dev restart 2>&1)
 check "orchestrator restarts the dev server" 'printf "%s" "$out" | grep -q "Running: http://localhost:4311" && curl -s localhost:4311 | grep -q hi'
 "$STUDIO" dev stop >/dev/null
 
-echo "context"
+echo "context and compaction"
 TP="$T/t.jsonl"
+ctx() { # ctx <mode> <cwd> [extra jq fields] ; runs context.sh with the window set like Claude Code does
+  local x="${3:-}"; [ -n "$x" ] || x='{}'
+  jq -n --arg d "$2" --arg t "$TP" --argjson x "$x" '{cwd:$d, transcript_path:$t, session_id:"s1"} + $x' \
+    | CLAUDE_CODE_AUTO_COMPACT_WINDOW=270000 bash "$PLUGIN/scripts/context.sh" "$1"
+}
+check "init writes the auto-compact window to local settings" '[ "$(jq -r .env.CLAUDE_CODE_AUTO_COMPACT_WINDOW .claude/settings.local.json)" = 270000 ]'
+check "local settings stay out of git" 'git check-ignore -q .claude/settings.local.json'
+check "config has COMPACT_AT, not HANDOFF_AFTER" 'grep -q "^COMPACT_AT=270000" .team/config && ! grep -q HANDOFF_AFTER .team/config'
 echo '{"type":"assistant","message":{"usage":{"input_tokens":4,"cache_read_input_tokens":90000}}}' > "$TP"
 echo '{"type":"assistant","message":{"usage":{"input_tokens":4,"cache_read_input_tokens":250000,"cache_creation_input_tokens":1000}}}' >> "$TP"
-jq -n --arg d "$R" --arg t "$TP" '{cwd:$d, transcript_path:$t}' | bash "$PLUGIN/scripts/context.sh" record
+ctx record "$R"
 check "context recorded for orchestrator" 'grep -q "^251004" .team/context/main.tsv'
-n=$(jq -n --arg d "$R" --arg t "$TP" '{cwd:$d, transcript_path:$t}' | bash "$PLUGIN/scripts/context.sh" nudge)
-check "big orchestrator context gets a handoff nudge" 'printf "%s" "$n" | grep -q "handoff"'
-jq -n --arg d "$W" --arg t "$TP" '{cwd:$d, transcript_path:$t}' | bash "$PLUGIN/scripts/context.sh" record
-echo '{"type":"assistant","message":{"usage":{"input_tokens":4,"cache_read_input_tokens":150000}}}' > "$TP"
+n=$(ctx nudge "$R")
+check "orchestrator near COMPACT_AT gets a compaction reminder" 'printf "%s" "$n" | grep -q "compact automatically at 270k" && printf "%s" "$n" | grep -q "handoffs/orchestrator.md"'
+check "the reminder no longer starts a new session" '! printf "%s" "$n" | grep -qi "fresh orchestrator\|start_session"'
+check "the reminder comes once per session" '[ -z "$(ctx nudge "$R")" ]'
+n=$(ctx nudge "$R" '{"session_id":"s2"}')
+check "another session gets its own reminder" 'printf "%s" "$n" | grep -q "compact automatically"'
+n=$(jq -n --arg d "$R" --arg t "$TP" '{cwd:$d, transcript_path:$t, session_id:"s3"}' | env -u CLAUDE_CODE_AUTO_COMPACT_WINDOW bash "$PLUGIN/scripts/context.sh" nudge)
+check "without the window set, the orchestrator is told to run studio upgrade" 'printf "%s" "$n" | grep -q "studio upgrade"'
+ctx record "$W"
+n=$(ctx nudge "$W")
+check "owner reminder: compact, don't retire, update the note" 'printf "%s" "$n" | grep -q "don.t retire" && printf "%s" "$n" | grep -q "studio note ui"'
+p=$(ctx precompact "$R")
+check "precompact keeps the orchestrator role, questions and approvals" 'printf "%s" "$p" | grep -q "ORCHESTRATOR session" && printf "%s" "$p" | grep -q "open question to Alex, word for word" && printf "%s" "$p" | grep -q "approval Alex gave"'
+check "precompact ends with re-reading the board" 'printf "%s" "$p" | grep -q "After compacting, re-read $R/.team/board.md"'
+check "precompact stays under 10,000 characters" '[ "$(printf "%s" "$p" | wc -c)" -lt 10000 ]'
+p=$(ctx precompact "$W")
+check "owner precompact names its area and brief" 'printf "%s" "$p" | grep -q "ui OWNER session" && printf "%s" "$p" | grep -q ".team/briefs/ui.md"'
+ctx postcompact "$R" '{"trigger":"auto","compact_summary":"SUMMARY-TEXT"}'
+check "postcompact saves the summary" 'grep -q SUMMARY-TEXT .team/context/main-summary.md'
+a=$(ctx aftercompact "$R")
+check "after compacting, the session is told to re-read the board" 'printf "%s" "$a" | jq -e ".hookSpecificOutput.hookEventName == \"SessionStart\"" >/dev/null && printf "%s" "$a" | grep -q "just compacted"'
+check "after compacting, the reminder can come again" '[ -n "$(ctx nudge "$R")" ]'
+echo '{"type":"assistant","message":{"usage":{"input_tokens":4,"cache_read_input_tokens":115000}}}' > "$TP"
 echo '{"type":"assistant","message":{"usage":{"input_tokens":4,"cache_read_input_tokens":200000}}}' >> "$TP"
-n=$(jq -n --arg d "$R" --arg t "$TP" '{cwd:$d, transcript_path:$t}' | bash "$PLUGIN/scripts/context.sh" nudge)
-check "big starting size alone gets no nudge (only growth counts)" '[ -z "$n" ]'
+check "below the reminder line, no reminder" '[ -z "$(ctx nudge "$R" "{\"session_id\":\"s9\"}")" ]'
 s=$("$STUDIO" status)
-check "status shows the owner branch with context" 'printf "%s" "$s" | grep -q "team-ui — .*251k context (+161k since start)"'
+check "status shows the owner branch with context" 'printf "%s" "$s" | grep -q "team-ui — .*251k context, active"'
+check "status shows compactions and the window" 'printf "%s" "$s" | grep -q "Orchestrator: .*compacted 1x" && printf "%s" "$s" | grep -q "compact in place at 270k"'
+echo "a note" | (cd "$W" && "$STUDIO" note ui >/dev/null)
+check "studio note from a worktree writes the main checkout's handoff" 'grep -q "a note" "$R/.team/handoffs/ui.md"'
+
+echo "upgrade an older .team/"
+U="$T/old"; mkdir -p "$U"; cd "$U" || exit 1
+git init -q -b main && echo x > f && git add f && git commit -qm init
+"$STUDIO" init --main main --port 4999 --approver Alex >/dev/null
+rm -rf .claude
+awk '/^# Sessions compact in place/{print "# When a session'"'"'s context has grown this many tokens past its starting size, Studio nudges it to"; next}
+     /^# Sessions start around/{print "# hand off to a fresh session. (Sessions start big with many tools installed; only growth counts.)"; next}
+     /^COMPACT_AT=/{print "HANDOFF_AFTER=150000"; next} {print}' .team/config > c.tmp && mv c.tmp .team/config
+check "old-style config has HANDOFF_AFTER" 'grep -q "^HANDOFF_AFTER=" .team/config'
+"$STUDIO" upgrade >/dev/null
+check "upgrade swaps HANDOFF_AFTER for COMPACT_AT" 'grep -q "^COMPACT_AT=270000" .team/config && ! grep -q "HANDOFF_AFTER\|hand off to a fresh" .team/config'
+check "upgrade writes the window, keeping other local settings" '[ "$(jq -r .env.CLAUDE_CODE_AUTO_COMPACT_WINDOW .claude/settings.local.json)" = 270000 ]'
+echo '{"permissions":{"allow":["Bash(ls)"]}}' > .claude/settings.local.json
+sed -i "" "s/^COMPACT_AT=.*/COMPACT_AT=300000/" .team/config
+"$STUDIO" upgrade >/dev/null
+check "re-running upgrade applies a new COMPACT_AT and keeps permissions" '[ "$(jq -r .env.CLAUDE_CODE_AUTO_COMPACT_WINDOW .claude/settings.local.json)" = 300000 ] && jq -e ".permissions.allow[0]" .claude/settings.local.json >/dev/null'
+check "upgrade leaves git status clean" '[ -z "$(git status --porcelain)" ]'
+sed -i "" "s/^COMPACT_AT=.*/COMPACT_AT=50000/" .team/config
+check "COMPACT_AT under 100k is refused" '! "$STUDIO" upgrade >/dev/null 2>&1'
+cd "$R" || exit 1
 check "status shows the merge" 'printf "%s" "$s" | grep -q "Merge ui"'
 
 echo
