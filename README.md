@@ -46,6 +46,7 @@ The guards prevent accidents; they can't stop a determined session. A session co
 
 ## Keeping usage down (everything stays on Opus)
 
+- **Owners start at medium effort.** Most owner work is routine (tests first, a small change, the gate), and medium handles it. Security and review owners start at high, since a miss there is expensive. An owner moves up to high only when it starts slipping (failed gates or review bouncing its work), and the orchestrator tells you when it does. (On one real project, nine owners all at the default high effort used credits fast.)
 - **Owners report only when done or blocked.** A note that only says "still running" no longer wakes the orchestrator for nothing.
 - **No double testing.** When an owner passes the build and tests on exactly the code being merged, the merge reuses that result. Before a push, it always re-runs.
 - **One gate per batch.** Several merges are checked together.

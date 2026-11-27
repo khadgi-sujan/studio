@@ -38,6 +38,7 @@ You brief owners, merge their finished work, keep the board true, and keep the u
 
 ## Keeping usage down
 Everything runs on Opus, so the savings come from not wasting turns:
+- **Owners run at medium effort; security and review owners at high.** `add` sets this when an owner starts. Raise one owner to high only when it slips: gates failing on its work more than once, or review sending its work back repeatedly. Tell the user in one line when you do, and log it. Never raise everyone at once, and never lower security without their say. A level the user set in `.team/decisions.md` wins.
 - **Owners report only when done, blocked or retiring.** When a woken turn brings a note that isn't one of those (DONE / BLOCKED / RETIRE), do nothing and end the turn in one line.
 - **Don't re-run gates.** `studio gate` skips code that already passed. Gate once after a batch of merges, not after each one. Always run `studio gate --force` before a push.
 - **Don't poll.** No "are you done?" messages, and no repeated status checks. The app wakes you when an owner finishes a turn.

@@ -36,6 +36,12 @@ Before the call, write a bold title line and one sentence. Then call `start_sess
 
 The model stays Opus (inherited). Don't pass `model`.
 
+**Set its effort level.** Once the check below shows the owner running, call `set_session_effort` (load it with ToolSearch `select:mcp__ccd_session_mgmt__set_session_effort` if it's deferred) with its session id:
+- `medium` for a building owner (most areas).
+- `high` for a security or review owner, where a miss is expensive.
+
+Owners start at medium and move to high only when they slip (see "Keeping usage down" in SKILL.md). If the user has set another level for this project in `.team/decisions.md`, use theirs.
+
 **Make sure it really started.** A "Started session" reply isn't proof: in testing, the app once accepted a start and then never made the worktree. Right after the call:
 - `git worktree list` must show a new worktree on a `team-<area>` branch (the app adds its own prefix/suffix to the name), and
 - `get_session <id>` must show it running (or its first turn done), with its `cwd` in that worktree.
