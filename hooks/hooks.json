@@ -1,5 +1,5 @@
 {
-  "description": "Studio team guards: no pushes from owner threads, no dev-port use in threads, no committing .team/, quoted approval in merge messages, one push per go; and compaction in place: a context-size reminder, summary instructions before compacting, and a re-read of the board after.",
+  "description": "Studio team guards: no pushes from owner threads, no dev-port use in threads, no committing .team/, quoted approval in merge messages, one push per go; a check when an owner reports DONE (studio check --quick); and compaction in place: a context-size reminder, summary instructions before compacting, and a re-read of the board after.",
   "hooks": {
     "PreToolUse": [
       {
@@ -26,6 +26,11 @@
       {
         "hooks": [
           { "type": "command", "command": "bash", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/context.sh", "record"], "timeout": 10 }
+        ]
+      },
+      {
+        "hooks": [
+          { "type": "command", "command": "bash", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/done-check.sh"], "timeout": 60 }
         ]
       }
     ],

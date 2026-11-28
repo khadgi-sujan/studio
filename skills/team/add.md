@@ -61,4 +61,5 @@ If either check fails, don't record the owner as working. Tell the user in one p
 ## 4. Record it (only once the checks above pass)
 - Update the area's OWNERSHIP row: set session to `<name> (<session id>)` and status to `working: <task, a few words>`.
 - Run `studio log orchestrator "started <area> owner: <task>"`.
+- Add its first task to the list: `studio task add <id> "<task>" --owner <area>` (with `--waits` if it can't land without another task or a review).
 - Tell the user in one line, linking the session as `[<title>](#<session id>)`.

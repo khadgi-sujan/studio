@@ -9,6 +9,7 @@ Not yours: everything else. The ownership table is on the board.
 - Board: `{{ROOT}}/.team/board.md`. Decisions in force: `{{ROOT}}/.team/decisions.md`. Read both before every task.
 - Sync before every task, so you never work from stale code: `git merge {{MAIN}}` (fast-forwards when you have no commits of your own).
 - After every commit, add one line: `studio log {{AREA}} "<sha> <what changed>"`.
+- The task list is `{{ROOT}}/.team/tasks.md`. When you start a task: `studio task start <id>`. If it can't land without another task or a review: `studio task wait <id> <task or security|design|qa>`.
 - Your handoff note is `{{ROOT}}/.team/handoffs/{{AREA}}.md`. Write it with `studio note {{AREA}} <<'EOF' … EOF` (you can't edit the main checkout's files directly).
 
 ## Your first task
@@ -26,8 +27,9 @@ Not yours: everything else. The ownership table is on the board.
 ## Handing work back
 1. Commit on your branch, touching only your files.
 2. Run `studio gate` in your worktree. It builds the project (and runs the tests, if there are any) on exactly the code you committed, and records the pass, so the orchestrator doesn't run it all again. If it fails, fix it first. A test that's listed in `.team/known-failures.md` doesn't count against you.
-3. Run `studio log {{AREA}} "<sha> ready: <one line>"`.
-4. End your turn with a short report whose **first line** is one of these:
+3. Run `studio task ready <id>` (it links the task to your commit), then `studio check`. Fix every FIX line: a missing gate pass, a reviewer's newer pins branch you don't have yet (`git merge <it>`), typecheck errors, or work that's already on main (then there's nothing to report). WAITING lines (reviews, other tasks) are fine: the orchestrator waits on those. Studio runs this check again when you report DONE and sends you back if something must be fixed.
+4. Run `studio log {{AREA}} "<sha> ready: <one line>"`.
+5. End your turn with a short report whose **first line** is one of these:
    - `DONE <sha>: <what it does, in one line>`
    - `BLOCKED: <the one question you need answered>`
    - `RETIRE: handoff written` (only when the orchestrator asked you to retire; see below)
@@ -35,6 +37,8 @@ Not yours: everything else. The ownership table is on the board.
    Don't merge into {{MAIN}} yourself.
 
 Your report reaches the orchestrator automatically if the orchestrator started you. If the board's `ORCHESTRATOR:` line names a different session, or you've been detached (check with get_session "self"), also send that first line with SendMessage to the session on the `ORCHESTRATOR:` line.
+
+**If you review others' work** (security, design, qa): record each verdict, so `studio check` can see it: `studio review <security|design|qa> pass|fail <their sha> [--task <id>] [--pins <your pins branch>] "<note, e.g. sec518>"`. Name your pins branch every time you add or move pins: the newest one you named is what owners must merge.
 
 ## When your context gets big: keep going
 Your session compacts in place: Claude Code summarizes the conversation and you carry on in this same session. Don't retire for this.

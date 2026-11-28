@@ -11,8 +11,12 @@ If you have neither, ask them one question ("Merge <area>'s <one-line change> in
 
 ## 1. Check it
 - Work in ROOT (`studio root`), on MAIN_BRANCH. If there are uncommitted tracked changes in ROOT, stop and tell the user. Don't stash them.
+- Run `studio check <sha>`. It ends with one verdict:
+  - **READY TO MERGE:** the gate passed on this exact code, it contains the newest test pins a reviewer named, the reviews and tasks it waits on are in, and typecheck is 0 (where the project has one). Go on.
+  - **NOT NEEDED:** it's already on main (merged, or the same code). It's a repeat or stale DONE: tell the owner in one line, merge nothing.
+  - **NOT READY — fix first:** send the owner the FIX lines, word for word, and stop. (Missing pins: "please `git merge <pins branch>`, gate, and hand back the new sha".)
+  - **WAITING:** only reviews or other tasks are missing. Leave it; the merge happens when they land. Don't chase anyone.
 - Find whose commit it is: `git branch --contains <sha>` and match it to OWNERSHIP. Look at `git diff --stat MAIN...<sha>`. Files outside the owner's paths aren't a reason to refuse on their own, but mention them in one line.
-- If the owner reported a gate pass (`studio gate` PASS), note it.
 
 ## 2. Merge
 For each commit (several in a row is a batch):
@@ -40,6 +44,7 @@ It stops the server on DEV_PORT, runs CLEAN_BEFORE_DEV, starts DEV_COMMAND in RO
 
 ## 5. Board
 - Run `studio head`.
+- Run `studio task done <id>` for the task (the READY line names it, plus any task that merged inside it).
 - Run `studio log orchestrator "merged <area> <short sha>: <summary> (<APPROVER>: \"<words>\")"`.
 - Update the OWNERSHIP status for that area (for example `idle: <last merged thing>`). Update NOW if what the project looks like changed. Clear any WAITING ON line this settles.
 - **Relay only what matters.** If the merge changes something another owner depends on (shared files, data shapes, ids, design decisions), send that owner one short message. Owners sync to main before every task anyway, so don't broadcast.

@@ -12,7 +12,12 @@
 #   studio gate [--force]    build (+ tests) on the exact committed code; skips code that already passed
 #   studio dev restart|stop|status   the user's one dev server (orchestrator only)
 #   studio go "<quote>"      record the user's go for ONE push (the push hook uses it up)
-#   studio status            branches, gates, context sizes (used by /team status)
+#   studio status            branches, gates, context sizes, tasks ready and blocked (used by /team status)
+#   studio task add|start|ready|done|wait|unwait|rm|list   the task list in .team/tasks.md (studio task help)
+#   studio review <security|design|qa> pass|fail <commit> [--task id] [--pins branch] [note]
+#                            record a reviewer's verdict (and the test pins branch it names)
+#   studio check [<commit>] [--quick]   before a merge (and before an owner's DONE): gate, pins, reviews,
+#                            waits, not already on main, typecheck. One verdict: ready, or what's missing.
 set -uo pipefail
 
 die() { echo "studio: $*" >&2; exit 1; }
@@ -43,7 +48,7 @@ load_config() {
   . "$TEAM/config"
   : "${MAIN_BRANCH:=main}" "${DEV_PORT:=3000}" "${APPROVER:=the approver}"
   : "${BUILD_COMMAND:=}" "${TEST_COMMAND:=}" "${DEV_COMMAND:=}" "${CLEAN_BEFORE_DEV:=}"
-  : "${LOG_KEEP:=40}" "${COMPACT_AT:=270000}"
+  : "${LOG_KEEP:=40}" "${COMPACT_AT:=270000}" "${TYPECHECK_COMMAND:=}" "${REVIEW_KINDS:=security design qa}"
 }
 
 # Keep a path out of git through .git/info/exclude, without touching the project's .gitignore.
@@ -159,6 +164,8 @@ APPROVER=$(q "$approver")
 COMPACT_AT=270000
 # How many event-log lines stay on the board (older ones move to log-archive.md).
 LOG_KEEP=40
+# Typecheck for studio check. Empty: "npm run -s typecheck" when package.json has that script, else none.
+TYPECHECK_COMMAND=''
 # Filled in at the first /team ship (how to check the deploy and what URL to smoke-test).
 DEPLOY_CHECK=''
 SMOKE_URL=''
@@ -172,6 +179,7 @@ EOF
   sed -e "s|{{APPROVER}}|$approver|g" "$tpl/decisions.md" > "$team/decisions.md"
   cp "$tpl/known-failures.md" "$team/known-failures.md"
   : > "$team/log-archive.md"
+  TEAM="$team" REVIEW_KINDS="security design qa"; tasks_template > "$team/tasks.md"
   set_compact_window "$root" 270000
   (cd "$root" && "$0" log studio "team set up (main: $main, server: localhost:$port)")
   echo "Created $team"
@@ -263,10 +271,29 @@ cmd_upgrade() {
     echo "Config: replaced HANDOFF_AFTER (hand off to a new session) with COMPACT_AT=$COMPACT_AT (compact in place)."
   fi
   mkdir -p "$TEAM"/{briefs,handoffs,gates,logs,context}
+  if [ ! -f "$TEAM/tasks.md" ]; then
+    tasks_template > "$TEAM/tasks.md"
+    echo "Added the task list: .team/tasks.md (studio task help)."
+    "$0" log studio "added the task list (.team/tasks.md) and studio check" >/dev/null
+  fi
+  if ! grep -q '^## TASKS' "$TEAM/board.md"; then
+    tmp=$(mktemp)
+    STUDIO_SEC="$(board_tasks_section)" awk '
+      !done && (/^## WAITING ON/ || /^## EVENT LOG/) { print ENVIRON["STUDIO_SEC"]; print ""; done = 1 }
+      { print }
+      END { if (!done) { print ""; print ENVIRON["STUDIO_SEC"] } }' "$TEAM/board.md" > "$tmp" && cat "$tmp" > "$TEAM/board.md"
+    rm -f "$tmp"
+    echo "Board: added a TASKS section that points to .team/tasks.md."
+  fi
   set_compact_window "$ROOT" "$COMPACT_AT"
   echo "Auto-compact window: $COMPACT_AT tokens, in $ROOT/.claude/settings.local.json (this project only)."
   echo "Running sessions pick up the window now. The compaction hooks come with the Studio plugin update."
   "$0" log studio "sessions now compact in place at $((COMPACT_AT / 1000))k" >/dev/null
+}
+
+board_tasks_section() {
+  printf '%s\n' "## TASKS" \
+    "Who's doing what, and what waits on what: \`.team/tasks.md\`. Change it with \`studio task …\`; \`studio status\` shows what's ready and what's blocked. Before any merge: \`studio check <sha>\`."
 }
 
 cmd_note() {
@@ -362,12 +389,467 @@ cmd_status() {
   done < <(git -C "$ROOT" worktree list --porcelain; echo)
   [ -f "$TEAM/context/main.tsv" ] && echo && echo "Orchestrator: $(ctx_line main)"
   echo
+  task_list
+  echo
   local win; win=$(compact_window_now "$ROOT")
   if [ -n "$win" ]; then
     echo "Sessions compact in place at $((win / 1000))k tokens (COMPACT_AT). Their size drops back after each compaction."
   else
     echo "Compaction isn't set up in this project yet: run \`studio upgrade\` in the main checkout."
   fi
+  return 0
+}
+
+# ---------- task list, reviews, and the pre-merge check ----------
+# .team/tasks.md is a markdown table that `studio task` rewrites. Rows travel between functions
+# separated by the unit-separator character, so empty cells survive `read`.
+US=$'\x1f'
+TASKS_HEAD='| id | title | owner | status | waits on | commit |'
+TASKS_SEP='|---|---|---|---|---|---|'
+
+is_review() { case " $REVIEW_KINDS " in *" $1 "*) return 0 ;; esac; return 1; }
+
+tasks_template() {
+  cat <<EOF
+# Tasks
+
+Change this list with \`studio task …\` (run \`studio task help\`). \`studio status\` shows what's ready and what's blocked.
+- status: pending → in progress → review (handed back with a commit) → done (merged)
+- waits on: other task ids, or a review ($(printf '%s' "$REVIEW_KINDS" | sed 's/ /, /g')). A review is met by a PASS recorded with \`studio review\`.
+  A task it waits on is met once that task is done, or once its commit is inside this one (they merge together).
+
+$TASKS_HEAD
+$TASKS_SEP
+EOF
+}
+ensure_tasks() { [ -f "$TEAM/tasks.md" ] || tasks_template > "$TEAM/tasks.md"; }
+
+tasks_rows() { # one line per task: id title owner status waits commit
+  [ -f "$TEAM/tasks.md" ] || return 0
+  awk -v OFS="$US" '
+    /^\|[[:space:]]*id[[:space:]]*\|/ { t = 1; next }
+    !t || !/^\|/ { next }
+    /^\|[-|: ]+\|[[:space:]]*$/ { next }
+    { n = split($0, f, "|"); row = ""
+      for (i = 2; i <= 7; i++) {
+        v = (i < n) ? f[i] : ""; gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+        if (v == "—" || v == "-") v = ""
+        row = row (i > 2 ? OFS : "") v
+      }
+      print row }' "$TEAM/tasks.md"
+}
+
+tasks_write() { # rows on stdin replace the table; the text above it stays
+  local f="$TEAM/tasks.md" tmp; tmp=$(mktemp)
+  awk '/^\|[[:space:]]*id[[:space:]]*\|/ { exit } { print }' "$f" > "$tmp"
+  { echo "$TASKS_HEAD"; echo "$TASKS_SEP"
+    awk -F"$US" 'NF { for (i = 1; i <= 6; i++) { v = $i; gsub(/\|/, "/", v); if (v == "") v = "—"; printf "| %s ", v } print "|" }'
+  } >> "$tmp"
+  cat "$tmp" > "$f"; rm -f "$tmp"
+}
+put_rows() { if [ -n "$1" ]; then printf '%s\n' "$1"; fi | tasks_write; }
+
+task_get() { # task_get <id>: sets T_ID T_TITLE T_OWNER T_STATUS T_WAITS T_COMMIT
+  local line; line=$(tasks_rows | awk -F"$US" -v id="$1" '$1 == id' | head -1)
+  [ -n "$line" ] || return 1
+  IFS="$US" read -r T_ID T_TITLE T_OWNER T_STATUS T_WAITS T_COMMIT <<< "$line"
+}
+task_set() { # task_set <id> <column 1-6> <value>
+  put_rows "$(tasks_rows | awk -F"$US" -v OFS="$US" -v id="$1" -v c="$2" -v v="$3" '$1 == id { $c = v } { print }')"
+}
+
+with_lock() { # several sessions write the task list; take turns
+  local l="$TEAM/.tasks.lock" i=0 r
+  while ! mkdir "$l" 2>/dev/null; do
+    i=$((i + 1)); [ $i -gt 50 ] && rm -rf "$l"   # a lock older than ~5s was left by a crash
+    sleep 0.1
+  done
+  "$@"; r=$?
+  rmdir "$l" 2>/dev/null; return $r
+}
+
+my_area() { # an owner's area, from its branch: claude/payments-1a2b3c -> payments, team-ui -> ui
+  [ "$(studio_role "$PWD")" = owner ] || return 1
+  local b; b=$(git rev-parse --abbrev-ref HEAD 2>/dev/null) || return 1
+  printf '%s' "${b##*/}" | sed -E 's/^team-//; s/-[0-9a-f]{6}$//'
+}
+
+valid_id() {
+  case "$1" in ''|*[!a-z0-9._-]*|[._-]*) die "task ids are short lowercase words, like checkout or cart-api" ;; esac
+  is_review "$1" && die "$1 is a review name (it goes in \"waits on\"); pick another task id"
+  return 0
+}
+
+norm_waits() { # norm_waits <self-id> "<a, b + c>": "a, b, c"; warns about task ids that don't exist yet
+  local self="$1" x out=""
+  for x in $(printf '%s' "$2" | tr 'A-Z,+' 'a-z  '); do
+    [ "$x" = "$self" ] && die "a task can't wait on itself"
+    is_review "$x" || task_get "$x" || echo "studio: note: there's no task called $x yet. Add it, or it counts as not met." >&2
+    case ", $out, " in *", $x, "*) ;; *) out="${out:+$out, }$x" ;; esac
+  done
+  printf '%s' "$out"
+}
+
+resolve_commit() { git rev-parse -q --verify "$1^{commit}" 2>/dev/null || die "no commit called $1 here"; }
+
+task_add() {
+  local id="${1:-}" owner="" waits="" title=""; shift || true
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --owner) owner="${2:-}"; shift 2 ;;
+      --waits|--waits-on) waits="${2:-}"; shift 2 ;;
+      *) title="${title:+$title }$1"; shift ;;
+    esac
+  done
+  valid_id "$id"
+  [ -n "$title" ] || die "usage: studio task add <id> \"<title>\" [--owner <session>] [--waits \"<task>, security\"]"
+  task_get "$id" && die "there's already a task called $id"
+  waits=$(norm_waits "$id" "$waits") || exit 1
+  local rows; rows=$(tasks_rows)
+  put_rows "${rows:+$rows$'\n'}$id$US$title$US$owner${US}pending$US$waits$US"
+  echo "Added task $id: $title (pending${owner:+, $owner}${waits:+; waits on $waits})"
+}
+
+task_start() {
+  local id="${1:-}" owner="${2:-}"
+  task_get "$id" || die "usage: studio task start <id> [owner]  (no task called ${id:-…})"
+  [ -n "$owner" ] || owner=${T_OWNER:-$(my_area || true)}
+  task_set "$id" 3 "$owner"; task_set "$id" 4 "in progress"
+  echo "Task $id: in progress${owner:+ ($owner)}"
+}
+
+task_ready() {
+  local id="${1:-}" ref="${2:-HEAD}" sha
+  task_get "$id" || die "usage: studio task ready <id> [<commit>]  (no task called ${id:-…})"
+  sha=$(resolve_commit "$ref")
+  task_set "$id" 4 review; task_set "$id" 6 "${sha:0:10}"
+  echo "Task $id: in review with ${sha:0:10}. Before reporting DONE, run: studio check ${sha:0:10}"
+}
+
+task_done() {
+  [ $# -gt 0 ] || die "usage: studio task done <id> [more ids]"
+  local id
+  for id in "$@"; do task_get "$id" || die "no task called $id"; done
+  for id in "$@"; do task_set "$id" 4 done; echo "Task $id: done"; done
+}
+
+task_wait() {
+  local id="${1:-}"; shift || true
+  task_get "$id" || die "usage: studio task wait <id> <task or review> [more]  (no task called ${id:-…})"
+  [ $# -gt 0 ] || die "usage: studio task wait <id> <task or review> [more]"
+  local w; w=$(norm_waits "$id" "$T_WAITS, $*") || exit 1
+  task_set "$id" 5 "$w"; echo "Task $id waits on: $w"
+}
+
+task_unwait() {
+  local id="${1:-}" x keep="" y; shift || true
+  task_get "$id" || die "usage: studio task unwait <id> <task or review> [more]"
+  for y in $(printf '%s' "$T_WAITS" | tr ',' ' '); do
+    for x in "$@"; do [ "$x" = "$y" ] && continue 2; done
+    keep="${keep:+$keep, }$y"
+  done
+  task_set "$id" 5 "$keep"; echo "Task $id waits on: ${keep:-nothing}"
+}
+
+task_rm() {
+  local id="${1:-}"
+  task_get "$id" || die "usage: studio task rm <id>"
+  put_rows "$(tasks_rows | awk -F"$US" -v id="$id" '$1 != id')"
+  echo "Removed task $id"
+}
+
+# Reviews: .team/reviews.tsv, one line per verdict (tab-separated, "-" for empty):
+#   time  kind  pass|fail  commit  task  pins-ref  pins-sha  who  note
+cmd_review() {
+  load_config
+  local kind="${1:-}" verdict ref="${3:-}" task="" pins="" psha="-" note="" sha who
+  verdict=$(printf '%s' "${2:-}" | tr 'A-Z' 'a-z')
+  is_review "$kind" && [ -n "$ref" ] && case "$verdict" in pass|fail) true ;; *) false ;; esac \
+    || die "usage: studio review <$(printf '%s' "$REVIEW_KINDS" | tr ' ' '|')> pass|fail <commit> [--task <id>] [--pins <branch>] [note]"
+  shift 3
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --task) task="${2:-}"; shift 2 ;;
+      --pins) pins="${2:-}"; shift 2 ;;
+      *) note="${note:+$note }$1"; shift ;;
+    esac
+  done
+  sha=$(resolve_commit "$ref")
+  if [ -n "$task" ]; then ensure_tasks; task_get "$task" || die "no task called $task"; fi
+  if [ -n "$pins" ]; then
+    psha=$(git rev-parse -q --verify "$pins^{commit}" 2>/dev/null) || die "no branch or commit called $pins here"
+  fi
+  who=$(my_area || studio_role "$PWD")
+  note=$(printf '%s' "$note" | tr '\t\n' '  ')
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(now)" "$kind" "$verdict" "$sha" "${task:--}" "${pins:--}" "$psha" "$who" "${note:--}" >> "$TEAM/reviews.tsv"
+  local up; up=$(printf '%s' "$verdict" | tr 'a-z' 'A-Z')
+  "$0" log "$kind" "$kind $up ${sha:0:8}${task:+ (task $task)}${pins:+, pins $pins (${psha:0:8})}${note:+: $note}" >/dev/null
+  echo "Recorded: $kind $up on ${sha:0:8}${task:+ for task $task}${pins:+, pins $pins at ${psha:0:8}}."
+}
+
+relevant_reviews() { # relevant_reviews <commit or empty> <task or empty>: review lines that belong to this work
+  local f="$TEAM/reviews.tsv" set
+  [ -s "$f" ] || return 0
+  set=$(mktemp)
+  [ -n "$1" ] && git -C "$ROOT" rev-list "$1" "^$MAIN_BRANCH" > "$set" 2>/dev/null
+  # Recorded for this task, or on a commit that's part of this work (in it, and not on main yet).
+  awk -F'\t' -v task="$2" 'FILENAME == ARGV[1] { mine[$1] = 1; next } (task != "" && $5 == task) || ($4 in mine)' "$set" "$f"
+  rm -f "$set"
+}
+
+is_in() { git -C "$ROOT" merge-base --is-ancestor "$1" "$2" 2>/dev/null; } # is_in <commit> <contained in>
+
+# eval_wait <wait> <commit or empty> <file of relevant reviews>: "met|open|fail<US>words"
+eval_wait() {
+  local w="$1" c="$2" rf="$3" last t k v rc tk pr ps who note n
+  if is_review "$w"; then
+    last=$(awk -F'\t' -v k="$w" '$2 == k' "$rf" | tail -1)
+    if [ -z "$last" ]; then printf 'open%s%s PASS' "$US" "$w"; return; fi
+    IFS=$'\t' read -r t k v rc tk pr ps who note <<< "$last"
+    [ "$note" = "-" ] && note=""
+    if [ "$v" = pass ]; then
+      n=""; [ -n "$c" ] && n=$(git -C "$ROOT" rev-list --count "$rc..$c" 2>/dev/null)
+      printf 'met%s%s PASS on %s%s%s' "$US" "$w" "${rc:0:8}" "${note:+ ($note)}" \
+        "$( [ "${n:-0}" -gt 0 ] && printf ' — %s commit(s) since; check they are only its follow-ups' "$n")"
+    else
+      printf 'fail%s%s FAIL on %s%s' "$US" "$w" "${rc:0:8}" "${note:+: $note}"
+    fi
+    return
+  fi
+  if ! task_get "$w"; then printf 'open%stask %s (there is no such task)' "$US" "$w"; return; fi
+  if [ "$T_STATUS" = done ]; then printf 'met%stask %s is done' "$US" "$w"; return; fi
+  if [ -n "$c" ] && [ -n "$T_COMMIT" ] && is_in "$T_COMMIT" "$c"; then
+    printf 'met%stask %s (%s) is inside this commit, so it merges with it' "$US" "$w" "$T_COMMIT"; return
+  fi
+  printf 'open%stask %s (%s%s)' "$US" "$w" "${T_OWNER:-no owner}" "${T_STATUS:+, $T_STATUS}"
+}
+
+# eval_pins <commit> <file of relevant reviews>: the newest pins named for this work must be in the commit.
+eval_pins() {
+  local c="$1" rf="$2" last t k v rc tk pr ps who note p
+  last=$(awk -F'\t' '$6 != "-"' "$rf" | tail -1)
+  [ -n "$last" ] || return 0
+  IFS=$'\t' read -r t k v rc tk pr ps who note <<< "$last"
+  # A branch counts at its tip today (the reviewer may have added to it); otherwise the commit recorded.
+  p=$(git -C "$ROOT" rev-parse -q --verify "refs/heads/$pr^{commit}" 2>/dev/null || echo "$ps")
+  if is_in "$p" "$c"; then
+    printf 'met%scontains %s'"'"'s latest pins: %s (%s)' "$US" "$k" "$pr" "${p:0:8}"
+  else
+    printf 'fail%sdoes not contain %s'"'"'s latest pins %s (%s). Sync them in: git merge %s' "$US" "$k" "$pr" "${p:0:8}" "$pr"
+  fi
+}
+
+on_main() { # on_main <commit>: prints how it's already on main, if it is
+  local c="$1" tree dup
+  if is_in "$c" "$MAIN_BRANCH"; then echo "${c:0:8} is already merged into $MAIN_BRANCH"; return 0; fi
+  tree=$(git -C "$ROOT" rev-parse "$c^{tree}")
+  dup=$(git -C "$ROOT" log --format='%H %T' -300 "$MAIN_BRANCH" | awk -v t="$tree" '$2 == t { print substr($1, 1, 8); exit }')
+  [ -n "$dup" ] && { echo "the same code is already on $MAIN_BRANCH as $dup"; return 0; }
+  return 1
+}
+
+task_list() { # task_list [--all]
+  local all=0 id title owner status waits commit c rf label rank open fail r kind words gate
+  [ "${1:-}" = "--all" ] && all=1
+  local out; out=$(mktemp); rf=$(mktemp)
+  while IFS="$US" read -r id title owner status waits commit; do
+    [ -n "$id" ] || continue
+    if [ "$status" = done ]; then
+      [ "$all" = 1 ] && printf '9\t  done: %s — %s%s\n' "$id" "$title" "${owner:+ ($owner)}" >> "$out"
+      continue
+    fi
+    c=""; [ -n "$commit" ] && c=$(git -C "$ROOT" rev-parse -q --verify "$commit^{commit}" 2>/dev/null)
+    relevant_reviews "$c" "$id" > "$rf"
+    open=""; fail=""
+    for w in $(printf '%s' "$waits" | tr ',' ' '); do
+      r=$(eval_wait "$w" "$c" "$rf"); kind=${r%%"$US"*}; words=${r#*"$US"}
+      case "$kind" in open) open="${open:+$open; }$words" ;; fail) fail="${fail:+$fail; }$words" ;; esac
+    done
+    if [ "$status" = review ] && [ -n "$commit" ]; then
+      if [ -z "$c" ]; then fail="${fail:+$fail; }commit $commit not found"
+      elif words=$(on_main "$c"); then fail="${fail:+$fail; }$words (mark it done?)"
+      else
+        r=$(eval_pins "$c" "$rf"); [ "${r%%"$US"*}" = fail ] && fail="${fail:+$fail; }pins missing"
+        gate="$TEAM/gates/$(git -C "$ROOT" rev-parse "$c^{tree}").pass"
+        [ -f "$gate" ] || open="${open:+$open; }gate pass"
+      fi
+    fi
+    local who="${owner:-no owner yet}${commit:+, $commit}"
+    case "$status" in
+      review)
+        if [ -n "$fail" ]; then rank=1; label="needs fixing before merge"
+        elif [ -n "$open" ]; then rank=4; label="in review, waiting"
+        else rank=0; label="ready to merge (run studio check $commit)"; fi ;;
+      "in progress") rank=3; label="in progress" ;;
+      *) if [ -n "$open$fail" ]; then rank=5; label="blocked"; else rank=2; label="ready to start"; fi ;;
+    esac
+    printf '%s\t  %s: %s — %s (%s)%s%s\n' "$rank" "$label" "$id" "$title" "$who" \
+      "${fail:+ — fix: $fail}" "${open:+ — waits on: $open}" >> "$out"
+  done < <(tasks_rows)
+  if [ -s "$out" ]; then
+    echo "Tasks (.team/tasks.md):"
+    sort -t$'\t' -k1,1n -s "$out" | cut -f2-
+  else
+    echo "Tasks: none open (.team/tasks.md). Add one with: studio task add <id> \"<title>\" --owner <session>"
+  fi
+  rm -f "$out" "$rf"
+}
+
+cmd_task() {
+  load_config; ensure_tasks
+  local sub="${1:-list}"; shift || true
+  case "$sub" in
+    add|start|ready|done|wait|unwait|rm) with_lock "task_$sub" "$@" ;;
+    list) task_list "$@" ;;
+    *) cat <<'EOF'
+studio task add <id> "<title>" [--owner <session>] [--waits "<task>, security"]
+studio task start <id> [owner]        status: in progress (an owner can leave out its own name)
+studio task ready <id> [<commit>]     status: review, handed back with that commit (default HEAD)
+studio task done <id> [more]          status: done (after the merge)
+studio task wait <id> <task|review>…  add to "waits on" (reviews: security, design, qa)
+studio task unwait <id> <task|review>…
+studio task rm <id>
+studio task list [--all]              what's ready and what's blocked (also in studio status)
+EOF
+       [ "$sub" = help ] ;;
+  esac
+}
+
+# studio check [<commit>] [--task <id>] [--quick]
+# Exit 0: ready to merge. 1: something must be fixed first, or it's already on main. 2: only waiting on others.
+cmd_check() {
+  load_config
+  local ref="HEAD" task="" quick=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --task) task="${2:-}"; shift 2 ;;
+      --quick) quick=1; shift ;;
+      *) ref="$1"; shift ;;
+    esac
+  done
+  local c short tree subj dup
+  c=$(resolve_commit "$ref"); short=${c:0:8}
+  tree=$(git -C "$ROOT" rev-parse "$c^{tree}")
+  subj=$(git -C "$ROOT" log -1 --format=%s "$c" | cut -c1-90)
+  echo "Checking $short — $subj"
+  if dup=$(on_main "$c"); then
+    echo "  FIX      $dup"
+    echo
+    echo "NOT NEEDED — $dup. Nothing to merge (a repeat or stale DONE?)."
+    return 1
+  fi
+  ensure_tasks
+  # Which task is this? The one handed back with this commit, or with a commit inside it.
+  if [ -z "$task" ]; then
+    local id title owner status waits commit tc
+    while IFS="$US" read -r id title owner status waits commit; do
+      [ -n "$commit" ] || continue
+      tc=$(git -C "$ROOT" rev-parse -q --verify "$commit^{commit}" 2>/dev/null) || continue
+      [ "$tc" = "$c" ] && { task="$id"; break; }
+      is_in "$tc" "$c" && ! is_in "$tc" "$MAIN_BRANCH" && task="$id"
+    done < <(tasks_rows)
+  fi
+  local fix="" wait="" rf r kind words
+  ok()    { printf '  ok       %s\n' "$*"; }
+  bad()   { printf '  FIX      %s\n' "$1"; fix="${fix:+$fix; }$2"; }
+  later() { printf '  WAITING  %s\n' "$1"; wait="${wait:+$wait; }$2"; }
+  info()  { printf '  note     %s\n' "$*"; }
+  if [ -n "$task" ]; then
+    task_get "$task" || die "no task called $task"
+    echo "Task: $task — $T_TITLE (${T_OWNER:-no owner}, $T_STATUS)"
+  else
+    info "no task is linked to this commit (an owner links one with: studio task ready <id> $short)"
+  fi
+  local twaits="${T_WAITS:-}"; [ -n "$task" ] || twaits=""
+
+  # 1. gate on this exact code
+  if [ -f "$TEAM/gates/$tree.pass" ]; then ok "gate passed on this exact code: $(head -1 "$TEAM/gates/$tree.pass")"
+  else bad "no gate pass for this exact code (tree ${tree:0:10}). Run studio gate where it's checked out." "gate pass"; fi
+  local behind; behind=$(git -C "$ROOT" rev-list --count "$c..$MAIN_BRANCH")
+  [ "$behind" -gt 0 ] && info "$behind commit(s) behind $MAIN_BRANCH: the merged result gets its own gate after merging"
+
+  # 2. reviews and pins that belong to this work
+  rf=$(mktemp); relevant_reviews "$c" "$task" > "$rf"
+  r=$(eval_pins "$c" "$rf")
+  case "${r%%"$US"*}" in
+    met) ok "${r#*"$US"}" ;;
+    fail) bad "${r#*"$US"}" "latest pins" ;;
+    *) info "no test pins named for this work" ;;
+  esac
+  local k need
+  for k in $REVIEW_KINDS; do
+    need=0; case ", $twaits, " in *", $k, "*) need=1 ;; esac
+    [ "$need" = 1 ] || awk -F'\t' -v k="$k" '$2 == k { f = 1 } END { exit !f }' "$rf" || continue
+    r=$(eval_wait "$k" "$c" "$rf"); kind=${r%%"$US"*}; words=${r#*"$US"}
+    case "$kind" in
+      met) ok "$words" ;;
+      fail) bad "$words" "$k PASS" ;;
+      open) later "no $k PASS recorded for this work yet (the task waits on it)" "$k PASS" ;;
+    esac
+  done
+
+  # 3. other tasks this one waits on
+  local w lands=""
+  for w in $(printf '%s' "$twaits" | tr ',' ' '); do
+    is_review "$w" && continue
+    r=$(eval_wait "$w" "$c" "$rf"); kind=${r%%"$US"*}; words=${r#*"$US"}
+    case "$kind" in
+      met) ok "$words"; case "$words" in *"merges with it") lands="$lands $w" ;; esac ;;
+      *) later "waits on $words" "$w" ;;
+    esac
+  done
+  rm -f "$rf"
+
+  # 4. typecheck, where the project has one
+  local tcmd="$TYPECHECK_COMMAND" rec="$TEAM/gates/$tree.typecheck"
+  if [ -z "$tcmd" ] && git -C "$ROOT" show "$c:package.json" 2>/dev/null | jq -e '.scripts.typecheck' >/dev/null 2>&1; then
+    tcmd="npm run -s typecheck"
+  fi
+  if [ -z "$tcmd" ]; then
+    info "typecheck: this project doesn't define one"
+  else
+    if [ ! -f "$rec" ] && [ "$quick" = 0 ]; then
+      # Run it where this exact code is checked out with no edits: here, or one of the worktrees.
+      local d dir="" log rc n
+      for d in "$(git rev-parse --show-toplevel 2>/dev/null)" $(git -C "$ROOT" worktree list --porcelain | sed -n 's/^worktree //p'); do
+        [ -d "$d" ] || continue
+        [ "$(git -C "$d" rev-parse 'HEAD^{tree}' 2>/dev/null)" = "$tree" ] || continue
+        [ -z "$(git -C "$d" status --porcelain --untracked-files=no)" ] || continue
+        dir="$d"; break
+      done
+      if [ -n "$dir" ]; then
+        log="$TEAM/logs/typecheck-${tree:0:10}.log"
+        echo "  …        running typecheck ($tcmd) in $dir"
+        (cd "$dir" && bash -c "$tcmd") > "$log" 2>&1; rc=$?
+        n=$(grep -cE 'error TS[0-9]+' "$log"); n=${n:-0}
+        [ "$rc" != 0 ] && [ "$n" = 0 ] && n="?"
+        [ "$rc" = 0 ] && [ "$n" != 0 ] && n=0   # exit 0 means clean, whatever the log says
+        printf '%s\t%s\t%s\n' "$n" "$(now)" "$log" > "$rec"
+      fi
+    fi
+    if [ -f "$rec" ]; then
+      n=$(cut -f1 "$rec")
+      case "$n" in
+        0) ok "typecheck: 0 errors" ;;
+        "?") bad "typecheck failed without countable errors (log: $(cut -f3 "$rec"))" "typecheck" ;;
+        *) bad "typecheck: $n error(s) (log: $(cut -f3 "$rec"))" "typecheck" ;;
+      esac
+    elif [ "$quick" = 1 ]; then
+      info "typecheck not run on this exact code yet (studio check without --quick runs it)"
+    else
+      bad "typecheck not run: no checkout has this exact code with no edits. Run studio check in the owner's worktree." "typecheck"
+    fi
+  fi
+
+  echo
+  if [ -n "$fix" ]; then
+    echo "NOT READY — fix first: $fix.${wait:+ Also waiting on: $wait.}"
+    return 1
+  elif [ -n "$wait" ]; then
+    echo "WAITING — everything else is in place; still waiting on: $wait."
+    return 2
+  fi
+  echo "READY TO MERGE — $short${task:+ (task $task)}. After merging: studio task done ${task:-<id>}$lands"
   return 0
 }
 
@@ -384,5 +866,8 @@ case "$sub" in
   dev) cmd_dev "$@" ;;
   go) cmd_go "$@" ;;
   status) cmd_status ;;
-  *) sed -n '2,17p' "$0"; exit 1 ;;
+  task) cmd_task "$@" ;;
+  review) cmd_review "$@" ;;
+  check) cmd_check "$@" ;;
+  *) sed -n '2,23p' "$0"; exit 1 ;;
 esac

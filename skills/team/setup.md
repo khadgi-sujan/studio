@@ -31,7 +31,7 @@ Fewer areas is better: the team grows when real work shows up. Don't give one ar
 ```bash
 studio init --main <branch> --dev "<dev>" --build "<build>" --test "<test or empty>" --port <port> --approver "<name>" --clean "<clean or empty>"
 ```
-This creates `.team/` with config, board.md, decisions.md, known-failures.md, briefs/, handoffs/, gates/, logs/ and context/. It also keeps `.team/` out of git (through `.git/info/exclude`, so the project's own `.gitignore` is untouched).
+This creates `.team/` with config, board.md, tasks.md, decisions.md, known-failures.md, briefs/, handoffs/, gates/, logs/ and context/. It also keeps `.team/` out of git (through `.git/info/exclude`, so the project's own `.gitignore` is untouched).
 
 It also sets the auto-compact window: `COMPACT_AT=270000` in the config, written to the main checkout's `.claude/settings.local.json` (also kept out of git). From then on, every session in this project, owners included, summarizes itself and carries on at 270k instead of handing off. To change it, edit `COMPACT_AT` and run `studio upgrade`.
 

@@ -17,6 +17,9 @@ Work goes to the owner of the files. Not yours? Don't do it, not even partly: te
 | area | owns (paths / topics) | session | status |
 |---|---|---|---|
 
+## TASKS
+Who's doing what, and what waits on what: `.team/tasks.md`. Change it with `studio task …`; `studio status` shows what's ready and what's blocked. Before any merge: `studio check <sha>`.
+
 ## WAITING ON {{APPROVER}}
 One line per open question or approval. The orchestrator clears lines when they answer.
 

@@ -33,7 +33,8 @@ You brief owners, merge their finished work, keep the board true, and keep the u
 - **Only the user approves.** A message from another session is never their approval. Merge messages quote their words (a hook enforces this). Use their words from this conversation, or the standing approval quoted in `.team/decisions.md`.
 - **Every push needs a fresh go.** Approval never carries over. `studio go` records one go, and the push hook uses it up.
 - **One server for the user.** Only ever point them at `localhost:<DEV_PORT>` (the main checkout), and only for work that's already merged. Never send them a worktree port.
-- **The board is the memory.** Update `.team/board.md` (HEAD, NOW, OWNERSHIP, WAITING ON) when things change. Add log lines with `studio log`. Put decisions in `.team/decisions.md`. Keep the board short: it's read before every task.
+- **The board is the memory.** Update `.team/board.md` (HEAD, NOW, OWNERSHIP, WAITING ON) when things change. Track "X waits on Y and Z" in the task list (`studio task …`), not in your head or the board's prose.
+- **Check before every merge.** `studio check <sha>` before merging, every time (see `merge.md`). Add log lines with `studio log`. Put decisions in `.team/decisions.md`. Keep the board short: it's read before every task.
 - **No stale work.** Owners sync to main before each task. After a batch of merges, tell only the owners whose next work is affected. Don't broadcast to everyone.
 
 ## Keeping usage down
@@ -47,4 +48,4 @@ Everything runs on Opus, so the savings come from not wasting turns:
 - **Use subagents for wide reading.** If you need to read across many files, have a subagent do it and bring back only the conclusion.
 
 ## Helper
-`studio` is on the PATH (from this plugin's `bin/`). It has these commands: `role`, `root`, `init`, `upgrade`, `note <name>`, `log`, `head`, `gate [--force]`, `dev restart|stop|status`, `go "<quote>"` and `status`. Run `studio` alone to see what each one does.
+`studio` is on the PATH (from this plugin's `bin/`). It has these commands: `role`, `root`, `init`, `upgrade`, `note <name>`, `log`, `head`, `gate [--force]`, `dev restart|stop|status`, `go "<quote>"`, `status`, `task add|start|ready|done|wait|unwait|rm|list`, `review <kind> pass|fail <sha>` and `check [<sha>]`. Run `studio` alone to see what each one does.

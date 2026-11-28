@@ -1,17 +1,22 @@
 # /team upgrade (a `.team/` made by an older Studio)
 
-Use this in a project set up before Studio 0.2.0 (its `.team/config` has `HANDOFF_AFTER`, not `COMPACT_AT`). Older versions sent big sessions to a new session; now they compact in place. Run it from the orchestrator in the main checkout.
+Use this in a project set up before Studio 0.3.0: its `.team/config` has `HANDOFF_AFTER` (not `COMPACT_AT`), or `.team/tasks.md` is missing. Run it from the orchestrator in the main checkout. It's safe to run again, and it skips what's already done.
 
 1. Run `studio upgrade`. It:
+   - adds the task list, `.team/tasks.md`, and a short TASKS section on the board that points to it (nothing else on the board changes);
    - swaps `HANDOFF_AFTER` in `.team/config` for `COMPACT_AT=270000`;
    - writes `CLAUDE_CODE_AUTO_COMPACT_WINDOW` into the main checkout's `.claude/settings.local.json` (this project only, kept out of git; other settings in that file stay);
    - logs it on the board.
 
    It's safe to run again. Run it again after changing `COMPACT_AT` too.
 2. Running sessions pick up the new window as soon as the settings file is saved. The compaction hooks come with the plugin itself. A session started before the plugin update may still show the old "hand off" reminder: ignore it.
-3. Owners' briefs in `.team/briefs/` still say "retire when big". Send each **working** owner this one line (SendMessage, its session id from the board):
+3. **Task list.** Fill `.team/tasks.md` from the board, a few commands, not by hand: one `studio task add <id> "<title>" --owner <session> --waits "<task>, security"` per piece of work in flight or queued, then `studio task start` / `studio task ready <id> <sha>` to match where each stands. Then send each **working** owner this one line:
+   > Studio update: there's a task list (`.team/tasks.md`). Use `studio task start <id>` when you start, and before every DONE: `studio task ready <id>`, then `studio check`, fixing every FIX line. Reviewers: record verdicts with `studio review <kind> pass|fail <sha> [--task <id>] [--pins <branch>] "<note>"`.
+
+   Then add the same to each brief in `.team/briefs/` (see "The board", "Handing work back" and "If you review others' work" in `templates/owner-brief.md`).
+4. **Only if the config had `HANDOFF_AFTER`:** owners' briefs in `.team/briefs/` still say "retire when big". Send each **working** owner this one line (SendMessage, its session id from the board):
    > Studio update: when your context gets big, don't retire. Your session compacts in place. Keep your handoff note current with `studio note <area> <<'EOF' … EOF`. After a compaction, re-read the board, decisions, your brief and your note. Only RETIRE when I ask.
 
    Then update the "Retiring" part of each brief in `.team/briefs/` to match `templates/owner-brief.md`.
-4. If several orchestrator notes exist (`.team/handoffs/orchestrator-*.md`), fold what still matters into `.team/handoffs/orchestrator.md`. That's the one note from now on.
-5. Tell the user in one or two plain lines: sessions now summarize themselves and carry on at 270k instead of starting new ones. They can type `/compact` in any session to do it sooner.
+5. If several orchestrator notes exist (`.team/handoffs/orchestrator-*.md`), fold what still matters into `.team/handoffs/orchestrator.md`. That's the one note from now on.
+6. Tell the user in one or two plain lines what changed: there's now one task list showing what waits on what, and every merge gets one automatic check first. (If compaction was new too: sessions now summarize themselves and carry on at 270k; they can type `/compact` in any session to do it sooner.)

@@ -159,6 +159,125 @@ check "status shows compactions and the window" 'printf "%s" "$s" | grep -q "Orc
 echo "a note" | (cd "$W" && "$STUDIO" note ui >/dev/null)
 check "studio note from a worktree writes the main checkout's handoff" 'grep -q "a note" "$R/.team/handoffs/ui.md"'
 
+echo "tasks, reviews and studio check"
+Q="$T/tasks"; mkdir -p "$Q"; cd "$Q" || exit 1
+git init -q -b main
+cat > package.json <<'EOF'
+{ "name": "q", "private": true, "scripts": { "build": "node -e 0", "typecheck": "node tc.js" } }
+EOF
+# A stand-in typecheck: one error per file named bad*.ts
+echo "const b=require('fs').readdirSync('.').filter(f=>/^bad.*\.ts$/.test(f)); b.forEach(f=>console.log(f+'(1,1): error TS2322: nope')); process.exit(b.length?2:0)" > tc.js
+echo base > app.txt; git add -A && git commit -qm init
+"$STUDIO" init --main main --build "node -e 0" --port 4777 --approver Alex >/dev/null
+check "init creates the task list and the board points to it" '[ -f .team/tasks.md ] && grep -q "^## TASKS" .team/board.md && grep -q "tasks.md" .team/board.md'
+check "config has TYPECHECK_COMMAND" 'grep -q "^TYPECHECK_COMMAND=" .team/config'
+"$STUDIO" task add cart-api "cart API step" --owner cart >/dev/null
+out=$("$STUDIO" task add checkout "merge checkout | part C" --owner payments --waits "cart-api + security, design" 2>&1)
+check "task add records owner and waits" 'printf "%s" "$out" | grep -q "waits on cart-api, security, design"'
+check "a | in a title doesn't break the table" 'grep -q "| checkout | merge checkout / part C | payments | pending | cart-api, security, design | — |" .team/tasks.md'
+out=$("$STUDIO" task add ship "ship it" --waits "checkout, nosuch" 2>&1)
+check "waiting on an unknown task warns" 'printf "%s" "$out" | grep -q "no task called nosuch"'
+"$STUDIO" task unwait ship nosuch >/dev/null
+check "task ids can't be review names or repeats" '! "$STUDIO" task add security "x" 2>/dev/null && ! "$STUDIO" task add checkout "again" 2>/dev/null'
+check "a task can't wait on itself" '! "$STUDIO" task wait ship ship 2>/dev/null'
+for i in 1 2 3 4 5; do "$STUDIO" task add "p$i" "parallel $i" >/dev/null & done; wait
+check "five sessions adding at once all land" '[ "$("$STUDIO" task list | grep -c "parallel ")" = 5 ]'
+for i in 1 2 3 4 5; do "$STUDIO" task rm "p$i" >/dev/null; done
+l=$("$STUDIO" task list)
+check "list: blocked tasks say what they wait on" 'printf "%s" "$l" | grep -q "blocked: checkout .* waits on: task cart-api (cart, pending); security PASS; design PASS"'
+check "list: a task with nothing to wait on is ready to start" 'printf "%s" "$l" | grep -q "ready to start: cart-api"'
+
+git worktree add -q "$Q/wt/cart" -b team-cart main
+git worktree add -q "$Q/wt/payments" -b team-payments main
+WS="$Q/wt/cart"; WA="$Q/wt/payments"
+cd "$WS" && "$STUDIO" task start cart-api >/dev/null
+check "an owner starting a task needs no name" 'grep -q "| cart-api | cart API step | cart | in progress |" "$Q/.team/tasks.md"'
+echo api > api.txt && git add api.txt && git commit -qm "cart: API step" && "$STUDIO" gate >/dev/null
+"$STUDIO" task ready cart-api >/dev/null
+cd "$WA" && "$STUDIO" task start checkout >/dev/null
+echo checkout > checkout.txt && git add checkout.txt && git commit -qm "payments: checkout C"
+A1=$(git rev-parse HEAD)
+"$STUDIO" task ready checkout >/dev/null
+out=$("$STUDIO" check); rc=$?
+check "check: no gate pass is a fix-first" '[ $rc = 1 ] && printf "%s" "$out" | grep -q "FIX      no gate pass for this exact code" && printf "%s" "$out" | grep -q "^NOT READY — fix first: gate pass"'
+check "check finds the task from the commit" 'printf "%s" "$out" | grep -q "^Task: checkout"'
+check "check ran the typecheck in the worktree" 'printf "%s" "$out" | grep -q "ok       typecheck: 0 errors"'
+"$STUDIO" gate >/dev/null
+out=$("$STUDIO" check); rc=$?
+check "check: only waiting on others gives WAITING (exit 2)" '[ $rc = 2 ] && printf "%s" "$out" | grep -q "^WAITING — .*security PASS; design PASS; cart-api"'
+
+# security reviews the payments commit and re-pins tests on its own branch
+git -C "$Q" branch security-checkout-pins "$A1"
+git -C "$Q" worktree add -q "$Q/wt/security" security-checkout-pins
+SE="$Q/wt/security"
+(cd "$SE" && echo pin > checkout.pins.test && git add checkout.pins.test && git commit -qm "security: pins for checkout" \
+  && "$STUDIO" review security pass "$A1" --task checkout --pins security-checkout-pins "sec12" >/dev/null)
+check "review lands on the board's log" 'grep -q "security · security PASS ${A1:0:8} (task checkout), pins security-checkout-pins" "$Q/.team/board.md"'
+out=$("$STUDIO" check); rc=$?
+check "check: missing the latest pins is a fix-first" '[ $rc = 1 ] && printf "%s" "$out" | grep -q "does not contain security.s latest pins security-checkout-pins" && printf "%s" "$out" | grep -q "git merge security-checkout-pins"'
+check "check: the security PASS counts" 'printf "%s" "$out" | grep -q "ok       security PASS on ${A1:0:8} (sec12)"'
+git merge -q --no-edit security-checkout-pins
+out=$("$STUDIO" check); rc=$?
+check "check: new code needs its own gate pass" '[ $rc = 1 ] && printf "%s" "$out" | grep -q "no gate pass"'
+# the reviewer adds to its pins branch after naming it: the branch's tip is what counts
+(cd "$SE" && echo pin2 >> checkout.pins.test && git commit -qam "security: re-pin")
+"$STUDIO" gate >/dev/null
+out=$("$STUDIO" check)
+check "check: a pins branch that moved on must be synced again" 'printf "%s" "$out" | grep -q "does not contain security.s latest pins"'
+git merge -q --no-edit security-checkout-pins
+git merge -q --no-edit team-cart
+echo bad > bad1.ts && git add bad1.ts && git commit -qm "payments: oops" && "$STUDIO" gate >/dev/null
+out=$("$STUDIO" check); rc=$?
+check "check: typecheck errors are a fix-first" '[ $rc = 1 ] && printf "%s" "$out" | grep -q "FIX      typecheck: 1 error(s)"'
+check "check: the pins and a task inside this commit count" 'printf "%s" "$out" | grep -q "ok       contains security.s latest pins" && printf "%s" "$out" | grep -q "task cart-api .* is inside this commit"'
+check "check: commits since a review are pointed out" 'printf "%s" "$out" | grep -q "security PASS on ${A1:0:8} (sec12) — [0-9]* commit(s) since"'
+git rm -q bad1.ts && git commit -qm "payments: fix" && "$STUDIO" gate >/dev/null
+A2=$(git rev-parse HEAD); "$STUDIO" task ready checkout >/dev/null
+out=$("$STUDIO" check --quick); rc=$?
+check "check --quick doesn't run the typecheck" '[ $rc = 2 ] && printf "%s" "$out" | grep -q "typecheck not run on this exact code yet"'
+(cd "$SE" && "$STUDIO" review design pass "$A2" "wording ok" >/dev/null)
+out=$(cd "$Q" && "$STUDIO" check "$A2"); rc=$?
+check "check from the main checkout: READY TO MERGE" '[ $rc = 0 ] && printf "%s" "$out" | grep -q "^READY TO MERGE — ${A2:0:8} (task checkout). After merging: studio task done checkout cart-api"'
+check "check from the main checkout runs the typecheck in the owner's worktree" 'printf "%s" "$out" | grep -q "running typecheck .* in $WA"'
+st=$(cd "$Q" && "$STUDIO" status)
+check "status shows the task ready to merge" 'printf "%s" "$st" | grep -q "ready to merge (run studio check ${A2:0:10}): checkout"'
+(cd "$SE" && "$STUDIO" review security fail "$A2" --task checkout "R2: path not checked" >/dev/null)
+out=$(cd "$Q" && "$STUDIO" check "$A2"); rc=$?
+check "a later FAIL beats an earlier PASS" '[ $rc = 1 ] && printf "%s" "$out" | grep -q "FIX      security FAIL on ${A2:0:8}: R2: path not checked"'
+(cd "$SE" && "$STUDIO" review security pass "$A2" --task checkout "R2 fixed" >/dev/null)
+
+# the hook on an owner's DONE
+stop() { jq -n --arg d "$1" --arg m "$2" --argjson a "${3:-false}" '{cwd:$d, last_assistant_message:$m, stop_hook_active:$a}' | bash "$PLUGIN/scripts/done-check.sh"; }
+check "DONE hook: a ready commit passes quietly" '[ -z "$(stop "$WA" "**DONE ${A2:0:8}**: checkout C")" ]'
+(cd "$WA" && echo more >> checkout.txt && git commit -qam "payments: more")
+A3=$(git -C "$WA" rev-parse HEAD)
+h=$(stop "$WA" "DONE ${A3:0:8}: checkout C, now with more")
+check "DONE hook: no gate pass sends the owner back" 'printf "%s" "$h" | jq -e ".decision == \"block\"" >/dev/null && printf "%s" "$h" | grep -q "no gate pass"'
+check "DONE hook: never twice in a row" '[ -z "$(stop "$WA" "DONE ${A3:0:8}: x" true)" ]'
+check "DONE hook: only for DONE reports" '[ -z "$(stop "$WA" "BLOCKED: which colour?")" ]'
+check "DONE hook: not for the orchestrator" '[ -z "$(stop "$Q" "DONE ${A3:0:8}: x")" ]'
+check "DONE hook: a sha from elsewhere is ignored" '[ -z "$(stop "$WA" "DONE abcdef1234: x")" ]'
+TPD="$T/done.jsonl"
+jq -nc --arg t "DONE ${A3:0:8}: from the transcript" '{type:"assistant", message:{content:[{type:"text", text:$t}]}}' > "$TPD"
+h=$(jq -n --arg d "$WA" --arg t "$TPD" '{cwd:$d, transcript_path:$t}' | bash "$PLUGIN/scripts/done-check.sh")
+check "DONE hook: reads the report from the transcript too" 'printf "%s" "$h" | grep -q "\"block\""'
+
+# merged: a repeat DONE is caught
+cd "$Q" && git merge -q --no-ff "$A2" -m 'Merge checkout (Alex: "sure")'
+"$STUDIO" task done checkout cart-api >/dev/null
+out=$("$STUDIO" check "$A2"); rc=$?
+check "check: work already merged is NOT NEEDED" '[ $rc = 1 ] && printf "%s" "$out" | grep -q "^NOT NEEDED — ${A2:0:8} is already merged into main"'
+git -C "$WS" merge -q main && (cd "$WS" && git commit -q --allow-empty -m "cart: nothing new")
+E=$(git -C "$WS" rev-parse HEAD)
+out=$("$STUDIO" check "$E"); rc=$?
+check "check: the same code as main is NOT NEEDED" '[ $rc = 1 ] && printf "%s" "$out" | grep -q "same code is already on main"'
+h=$(stop "$WS" "DONE ${E:0:8}: again")
+check "DONE hook: a repeat DONE sends the owner back" 'printf "%s" "$h" | grep -q "already on main"'
+l=$("$STUDIO" task list)
+check "list: done tasks drop off and what waited on them is ready" '! printf "%s" "$l" | grep -q "checkout —" && printf "%s" "$l" | grep -q "ready to start: ship"'
+check "list --all shows done tasks" '"$STUDIO" task list --all | grep -q "done: checkout"'
+check "check leaves git status clean" '[ -z "$(git status --porcelain --untracked-files=no)" ]'
+
 echo "upgrade an older .team/"
 U="$T/old"; mkdir -p "$U"; cd "$U" || exit 1
 git init -q -b main && echo x > f && git add f && git commit -qm init
@@ -168,7 +287,14 @@ awk '/^# Sessions compact in place/{print "# When a session'"'"'s context has gr
      /^# Sessions start around/{print "# hand off to a fresh session. (Sessions start big with many tools installed; only growth counts.)"; next}
      /^COMPACT_AT=/{print "HANDOFF_AFTER=150000"; next} {print}' .team/config > c.tmp && mv c.tmp .team/config
 check "old-style config has HANDOFF_AFTER" 'grep -q "^HANDOFF_AFTER=" .team/config'
+rm .team/tasks.md
+awk '/^## TASKS/{skip=1; next} skip && /^## /{skip=0} !skip' .team/board.md > b.tmp && mv b.tmp .team/board.md
+check "old-style board has no task list" '! grep -q "^## TASKS" .team/board.md'
 "$STUDIO" upgrade >/dev/null
+check "upgrade adds the task list and a TASKS section before WAITING ON" '[ -f .team/tasks.md ] && awk "/^## TASKS/{t=NR} /^## WAITING ON/{w=NR} END{exit !(t && w && t < w)}" .team/board.md'
+"$STUDIO" task add first "first task" >/dev/null
+"$STUDIO" upgrade >/dev/null
+check "re-running upgrade keeps tasks and adds no second section" 'grep -q "| first |" .team/tasks.md && [ "$(grep -c "^## TASKS" .team/board.md)" = 1 ]'
 check "upgrade swaps HANDOFF_AFTER for COMPACT_AT" 'grep -q "^COMPACT_AT=270000" .team/config && ! grep -q "HANDOFF_AFTER\|hand off to a fresh" .team/config'
 check "upgrade writes the window, keeping other local settings" '[ "$(jq -r .env.CLAUDE_CODE_AUTO_COMPACT_WINDOW .claude/settings.local.json)" = 270000 ]'
 echo '{"permissions":{"allow":["Bash(ls)"]}}' > .claude/settings.local.json
