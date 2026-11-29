@@ -183,6 +183,23 @@ check "a task can't wait on itself" '! "$STUDIO" task wait ship ship 2>/dev/null
 for i in 1 2 3 4 5; do "$STUDIO" task add "p$i" "parallel $i" >/dev/null & done; wait
 check "five sessions adding at once all land" '[ "$("$STUDIO" task list | grep -c "parallel ")" = 5 ]'
 for i in 1 2 3 4 5; do "$STUDIO" task rm "p$i" >/dev/null; done
+# the lock: a slow but live holder is waited for, never broken; only a dead holder's lock is
+LK="$Q/.team/.tasks.lock"
+sleep 30 & HOLDER=$!
+mkdir "$LK" && echo "$HOLDER" > "$LK/pid"
+"$STUDIO" task add slow "added after a slow writer" >/dev/null 2>&1 & WAITER=$!
+sleep 7
+check "a live writer's lock isn't broken, even after 7s" '[ "$(cat "$LK/pid" 2>/dev/null)" = "$HOLDER" ] && kill -0 $WAITER 2>/dev/null && ! grep -q "| slow |" .team/tasks.md'
+rm -rf "$LK"; kill $HOLDER 2>/dev/null; wait $WAITER
+check "the waiting writer lands once the lock is free" 'grep -q "| slow |" .team/tasks.md && [ ! -e "$LK" ]'
+sh -c 'exit 0' & DEAD=$!; wait $DEAD
+mkdir "$LK" && echo "$DEAD" > "$LK/pid"
+s0=$(date +%s); "$STUDIO" task add crashed "after a crashed writer" >/dev/null 2>&1; s1=$(date +%s)
+check "a crashed writer's lock is cleared at once" 'grep -q "| crashed |" .team/tasks.md && [ $((s1 - s0)) -le 2 ] && [ ! -e "$LK" ]'
+mkdir "$LK" && touch -t "$(date -v-5M +%Y%m%d%H%M 2>/dev/null || date -d '5 min ago' +%Y%m%d%H%M)" "$LK"
+"$STUDIO" task add old "after an old lock with no pid" >/dev/null 2>&1
+check "an old lock with no holder recorded is cleared" 'grep -q "| old |" .team/tasks.md && [ ! -e "$LK" ]'
+for t in slow crashed old; do "$STUDIO" task rm "$t" >/dev/null; done
 l=$("$STUDIO" task list)
 check "list: blocked tasks say what they wait on" 'printf "%s" "$l" | grep -q "blocked: checkout .* waits on: task cart-api (cart, pending); security PASS; design PASS"'
 check "list: a task with nothing to wait on is ready to start" 'printf "%s" "$l" | grep -q "ready to start: cart-api"'

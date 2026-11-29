@@ -459,13 +459,26 @@ task_set() { # task_set <id> <column 1-6> <value>
 }
 
 with_lock() { # several sessions write the task list; take turns
-  local l="$TEAM/.tasks.lock" i=0 r
+  # The holder writes its pid into the lock. A waiter never breaks a live holder's lock, however
+  # long it waits; it clears the lock only when that holder has died (a crash), or when the lock
+  # has no pid and is over a minute old (a crash right after taking it). After 2 minutes it gives up.
+  local l="$TEAM/.tasks.lock" i=0 r pid
   while ! mkdir "$l" 2>/dev/null; do
-    i=$((i + 1)); [ $i -gt 50 ] && rm -rf "$l"   # a lock older than ~5s was left by a crash
+    pid=$(cat "$l/pid" 2>/dev/null)
+    if [ -n "$pid" ]; then
+      if ! kill -0 "$pid" 2>/dev/null && [ "$(cat "$l/pid" 2>/dev/null)" = "$pid" ]; then
+        rm -rf "$l"; continue
+      fi
+    elif [ -n "$(find "$l" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+      rm -rf "$l"; continue
+    fi
+    i=$((i + 1))
+    [ $i -le 1200 ] || die "the task list is locked by another session${pid:+ (pid $pid)}; try again in a moment"
     sleep 0.1
   done
+  echo $$ > "$l/pid"
   "$@"; r=$?
-  rmdir "$l" 2>/dev/null; return $r
+  rm -f "$l/pid"; rmdir "$l" 2>/dev/null; return $r
 }
 
 my_area() { # an owner's area, from its branch: claude/payments-1a2b3c -> payments, team-ui -> ui
