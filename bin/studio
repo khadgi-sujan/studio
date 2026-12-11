@@ -10,7 +10,7 @@
 #   studio log <who> <text>  add a line to the board's event log (keeps the board short)
 #   studio head              refresh the board's HEAD line
 #   studio gate [--force]    build (+ tests) on the exact committed code; skips code that already passed
-#   studio dev restart|stop|status   the user's one dev server (orchestrator only)
+#   studio dev restart|stop|status   the user's one dev server (orchestrator only; only what Studio started)
 #   studio go "<quote>"      record the user's go for ONE push (the push hook uses it up; direct flow)
 #   studio status            branches, gates, context sizes, tasks ready and blocked (used by /team status)
 #   studio task add|start|ready|done|wait|unwait|rm|list   the task list in .team/tasks.md (studio task help)
@@ -19,7 +19,11 @@
 #   studio check [<commit>] [--quick]   before a merge (and before an owner's DONE): gate, pins, reviews,
 #                            waits, not already on main, typecheck. One verdict: ready, or what's missing.
 #                            In the pr flow it also checks the pull request: pushed, CI green, review approved.
+#   studio lead add|rm|list [<session id>]   pr flow: which sessions are leads (everyone else is an owner)
+#   studio import-prs        pr flow: add each open pull request to the task list (pr-<number>)
 set -uo pipefail
+# shellcheck disable=SC1091
+. "$(cd "$(dirname "$0")/.." && pwd)/scripts/config.sh"   # read_config: .team/config is read as data, never sourced
 
 die() { echo "studio: $*" >&2; exit 1; }
 
@@ -33,9 +37,17 @@ studio_root() {
 }
 
 studio_role() {
-  local dir="${1:-$PWD}" root gd cd
+  local dir="${1:-$PWD}" root gd cd flow sid
   root=$(studio_root "$dir") || { echo none; return; }
   [ -f "$root/.team/config" ] || { echo none; return; }
+  # pr flow: the role is WHO the session is, not where it runs. Leads are listed in .team/leads; any other
+  # session (or one we can't name) is an owner. Hooks pass the session id as STUDIO_SESSION.
+  flow=$(read_config "$root/.team/config"; printf '%s' "${FLOW:-direct}")
+  if [ "$flow" = pr ]; then
+    sid=${STUDIO_SESSION-${CLAUDE_CODE_SESSION_ID:-}}
+    if [ -n "$sid" ] && grep -qxF -- "$sid" "$root/.team/leads" 2>/dev/null; then echo orchestrator; else echo owner; fi
+    return
+  fi
   gd=$(git -C "$dir" rev-parse --path-format=absolute --git-dir 2>/dev/null)
   cd=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
   if [ "$gd" != "$cd" ]; then echo owner; else echo orchestrator; fi
@@ -45,12 +57,24 @@ load_config() {
   ROOT=$(studio_root "$PWD") || die "not inside a git repository"
   TEAM="$ROOT/.team"
   [ -f "$TEAM/config" ] || die "no .team/config here — run /team setup first"
-  # shellcheck disable=SC1091
-  . "$TEAM/config"
+  read_config "$TEAM/config"
   : "${MAIN_BRANCH:=main}" "${DEV_PORT:=3000}" "${APPROVER:=the approver}"
   : "${BUILD_COMMAND:=}" "${TEST_COMMAND:=}" "${DEV_COMMAND:=}" "${CLEAN_BEFORE_DEV:=}"
   : "${LOG_KEEP:=40}" "${COMPACT_AT:=270000}" "${TYPECHECK_COMMAND:=}" "${REVIEW_KINDS:=security design qa}"
-  : "${FLOW:=direct}"
+  : "${FLOW:=direct}" "${APPROVAL:=quote}" "${DEV_HOSTS:=localhost,127.0.0.1,0.0.0.0,[::1]}"
+  # The pr flow defaults: CI on the pull request is the gate, and the user runs their own dev server.
+  if [ "$FLOW" = pr ]; then : "${LOCAL_GATE:=off}" "${MANAGE_DEV:=no}"; else : "${LOCAL_GATE:=on}" "${MANAGE_DEV:=yes}"; fi
+}
+
+# Hide secret-looking values before a log tail is printed into a conversation. The log file stays as it was.
+mask() {
+  perl -pe '
+    s/\b(Bearer|Basic)\s+\S+/$1 ***/gi;
+    s/\b((?:api[_-]?key|access[_-]?key|token|secret|passw(?:or)?d|cookie|authorization|credentials?)["\x27]?\s*[:=]\s*)(?!\*\*\*)\S+/$1***/gi;
+    s/\b([A-Z][A-Z0-9_]{2,})=(?!\*\*\*)\S+/$1=***/g;
+    s/\b[0-9a-fA-F]{32,}\b/***/g;
+    s{[A-Za-z0-9+/_-]{40,}={0,2}}{ my $m = $&; ($m =~ /\d/ && $m =~ /[a-z]/ && $m =~ /[A-Z]/) ? "***" : $m }ge;
+  '
 }
 
 # Keep a path out of git through .git/info/exclude, without touching the project's .gitignore.
@@ -67,7 +91,13 @@ exclude_path() { # exclude_path <root> <pattern> <comment>
 # change as soon as the file is saved.
 set_compact_window() { # set_compact_window <root> <tokens>
   local root="$1" at="$2" f="$1/.claude/settings.local.json" tmp
-  case "$at" in ''|*[!0-9]*) die "COMPACT_AT must be a plain token count, like 270000" ;; esac
+  if [ "$at" = off ]; then   # the user turned compaction off: Claude Code's own default applies again
+    [ -s "$f" ] && jq empty "$f" 2>/dev/null || return 0
+    tmp=$(mktemp)
+    jq 'if .env then .env |= del(.CLAUDE_CODE_AUTO_COMPACT_WINDOW) else . end' "$f" > "$tmp" && cat "$tmp" > "$f"
+    rm -f "$tmp"; return 0
+  fi
+  case "$at" in ''|*[!0-9]*) die "COMPACT_AT must be a plain token count, like 270000, or off" ;; esac
   [ "$at" -ge 100000 ] || die "COMPACT_AT must be at least 100000 (Claude Code's minimum)"
   mkdir -p "$root/.claude"
   [ -s "$f" ] || echo '{}' > "$f"
@@ -166,8 +196,17 @@ APPROVER=$(q "$approver")
 # How work reaches $main. direct: the orchestrator merges locally and pushes on a go.
 # pr: owners push their own branch and open a pull request; merging the approved pull request is the release.
 FLOW=$(q "$flow")
+# Approval for a pull request merge. quote: the merge subject quotes $approver's words (every merge).
+# github: an approved GitHub review is enough, because $approver's standing rule is in decisions.md.
+APPROVAL='quote'
+# Local gate: on = studio check needs a studio gate pass (and typecheck). off = CI on the pull request is the gate.
+LOCAL_GATE='$( [ "$flow" = pr ] && echo off || echo on )'
+# yes = the orchestrator restarts the dev server after merges. no = never start, restart or stop it.
+MANAGE_DEV='$( [ "$flow" = pr ] && echo no || echo yes )'
+# Hosts that reach the user's dev server on DEV_PORT (owners stay off them). Comma-separated.
+DEV_HOSTS='localhost,127.0.0.1,0.0.0.0,[::1]'
 # Sessions compact in place (summarize and carry on) when their context reaches this many tokens.
-# Sessions start around 115k with many tools installed. After changing it, run: studio upgrade
+# Sessions start around 115k with many tools installed. After changing it, run: studio upgrade. off = Studio leaves it alone.
 COMPACT_AT=270000
 # How many event-log lines stay on the board (older ones move to log-archive.md).
 LOG_KEEP=40
@@ -188,6 +227,10 @@ EOF
   : > "$team/log-archive.md"
   TEAM="$team" REVIEW_KINDS="security design qa"; tasks_template > "$team/tasks.md"
   set_compact_window "$root" 270000
+  if [ "$flow" = pr ]; then
+    if [ -n "${CLAUDE_CODE_SESSION_ID:-}" ]; then echo "$CLAUDE_CODE_SESSION_ID" > "$team/leads"
+    else : > "$team/leads"; echo "studio: no session id here. In the lead session, run: studio lead add" >&2; fi
+  fi
   (cd "$root" && "$0" log studio "team set up (main: $main, server: localhost:$port, flow: $flow)")
   echo "Created $team"
 }
@@ -225,8 +268,8 @@ cmd_gate() {
   local blog="$TEAM/logs/gate-$short-build.log" tlog="$TEAM/logs/gate-$short-test.log"
   echo "Building ($BUILD_COMMAND)…"
   if ! bash -c "$BUILD_COMMAND" > "$blog" 2>&1; then
-    echo "FAIL — build failed. Last lines (full log: $blog):"
-    tail -n 25 "$blog"
+    echo "FAIL — build failed. Last lines, secrets masked (full log: $blog):"
+    tail -n 25 "$blog" | mask
     return 1
   fi
   echo "Build passed."
@@ -242,12 +285,12 @@ cmd_gate() {
       failing=$(grep -E '(^|[[:space:]])(FAIL|FAILED|✕|×|✗)([[:space:]]|$)|^[[:space:]]*not ok ' "$tlog" | sed -E 's/[[:space:]]+/ /g' | sort -u)
       if [ -z "$failing" ]; then
         echo "FAIL — the tests exited with an error but no failing test names were found. Last lines (full log: $tlog):"
-        tail -n 25 "$tlog"; return 1
+        tail -n 25 "$tlog" | mask; return 1
       fi
       new=$(printf '%s\n' "$failing" | new_failures "$known")
       if [ -n "$new" ]; then
         echo "FAIL — new test failures (not in .team/known-failures.md). Full log: $tlog"
-        printf '%s\n' "$new" | head -n 30
+        printf '%s\n' "$new" | head -n 30 | mask
         return 1
       fi
       note="build ok, tests ok apart from known failures"
@@ -299,6 +342,11 @@ cmd_upgrade() {
     echo "Board: added a TASKS section that points to .team/tasks.md."
   fi
   set_compact_window "$ROOT" "$COMPACT_AT"
+  if [ "$COMPACT_AT" = off ]; then
+    echo "Auto-compact window: off (COMPACT_AT=off). Studio removed its setting; Claude Code's default applies."
+    "$0" log studio "Studio's auto-compact window is off" >/dev/null
+    return 0
+  fi
   echo "Auto-compact window: $COMPACT_AT tokens, in $ROOT/.claude/settings.local.json (this project only)."
   echo "Running sessions pick up the window now. The compaction hooks come with the Studio plugin update."
   "$0" log studio "sessions now compact in place at $((COMPACT_AT / 1000))k" >/dev/null
@@ -323,25 +371,69 @@ cmd_note() {
 
 port_pids() { lsof -ti tcp:"$DEV_PORT" -sTCP:LISTEN 2>/dev/null; }
 
+# The dev server Studio started: its pid and start time in .team/logs/dev.pid. Studio only ever stops that
+# process and its children, never whatever else happens to hold the port.
+proc_start() { ps -o lstart= -p "$1" 2>/dev/null | tr -s ' '; }
+dev_ours() { # prints the pid Studio started, if that same process is still running
+  local f="$TEAM/logs/dev.pid" pid st
+  [ -f "$f" ] || return 1
+  pid=$(sed -n 1p "$f"); st=$(sed -n 2p "$f")
+  [ -n "$pid" ] && [ -n "$st" ] && [ "$(proc_start "$pid")" = "$st" ] && echo "$pid"
+}
+descends() { # descends <pid> <ancestor>
+  local p="$1" i
+  for i in $(seq 1 40); do
+    [ "$p" = "$2" ] && return 0
+    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+    [ -n "$p" ] && [ "$p" -gt 1 ] || return 1
+  done
+  return 1
+}
+proc_tree() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do proc_tree "$c"; done; echo "$1"; }
+dev_stop() { # 0: the port is ours to use now; 1: something Studio didn't start holds it (left alone)
+  local ours p pids
+  ours=$(dev_ours)
+  for p in $(port_pids); do
+    if [ -z "$ours" ] || ! descends "$p" "$ours"; then
+      echo "localhost:$DEV_PORT is held by a process Studio didn't start (pid $p: $(ps -o command= -p "$p" 2>/dev/null | cut -c1-80)). Studio left it alone. Stop it yourself if it should go."
+      return 1
+    fi
+  done
+  if [ -n "$ours" ]; then
+    pids=$(proc_tree "$ours")
+    # shellcheck disable=SC2086
+    kill $pids 2>/dev/null; sleep 1
+    for p in $pids; do kill -0 "$p" 2>/dev/null && kill -9 "$p" 2>/dev/null; done
+  fi
+  rm -f "$TEAM/logs/dev.pid"
+  return 0
+}
+
 cmd_dev() {
   load_config
   [ "$(studio_role "$PWD")" = "orchestrator" ] || die "only the orchestrator runs the user's dev server (port $DEV_PORT)"
-  [ -n "$DEV_COMMAND" ] || die "no DEV_COMMAND in .team/config"
+  case "${1:-status}" in
+    stop|restart)
+      [ "$MANAGE_DEV" = no ] && die "MANAGE_DEV is no in .team/config: $APPROVER runs their own dev server, and Studio never starts, restarts or stops it."
+      [ -n "$DEV_COMMAND" ] || die "no DEV_COMMAND in .team/config" ;;
+  esac
   case "${1:-status}" in
     stop)
-      port_pids | xargs kill -9 2>/dev/null; echo "Stopped localhost:$DEV_PORT" ;;
+      dev_stop || return 1; echo "Stopped localhost:$DEV_PORT" ;;
     restart)
-      port_pids | xargs kill -9 2>/dev/null; sleep 1
+      dev_stop || return 1
       [ -n "$CLEAN_BEFORE_DEV" ] && (cd "$ROOT" && bash -c "$CLEAN_BEFORE_DEV")
       # Only the server goes to the background (not a wrapper shell), with every output in dev.log,
-      # so whoever ran `studio dev restart` gets control back right away.
-      ( cd "$ROOT" || exit 1; PORT="$DEV_PORT" nohup bash -c "$DEV_COMMAND" > "$TEAM/logs/dev.log" 2>&1 < /dev/null & ) > /dev/null 2>&1
+      # so whoever ran `studio dev restart` gets control back right away. Its pid is kept so that only it is stopped.
+      local pid
+      pid=$( cd "$ROOT" || exit 1; PORT="$DEV_PORT" nohup bash -c "$DEV_COMMAND" > "$TEAM/logs/dev.log" 2>&1 < /dev/null & echo $! )
+      printf '%s\n%s\n' "$pid" "$(proc_start "$pid")" > "$TEAM/logs/dev.pid"
       local i
       for i in $(seq 1 90); do
         if port_pids >/dev/null; then echo "Running: http://localhost:$DEV_PORT (log: .team/logs/dev.log)"; return 0; fi
         sleep 1
       done
-      echo "Dev server did not start within 90s. Last lines of .team/logs/dev.log:"; tail -n 20 "$TEAM/logs/dev.log"; return 1 ;;
+      echo "Dev server did not start within 90s. Last lines of .team/logs/dev.log (secrets masked):"; tail -n 20 "$TEAM/logs/dev.log" | mask; return 1 ;;
     status)
       if port_pids >/dev/null; then echo "Running: http://localhost:$DEV_PORT"; else echo "Not running (localhost:$DEV_PORT)"; fi ;;
     *) die "usage: studio dev restart|stop|status" ;;
@@ -405,7 +497,9 @@ cmd_status() {
   task_list
   echo
   local win; win=$(compact_window_now "$ROOT")
-  if [ -n "$win" ]; then
+  if [ "$COMPACT_AT" = off ]; then
+    echo "Studio's auto-compact window is off (COMPACT_AT=off)."
+  elif [ -n "$win" ]; then
     echo "Sessions compact in place at $((win / 1000))k tokens (COMPACT_AT). Their size drops back after each compaction."
   else
     echo "Compaction isn't set up in this project yet: run \`studio upgrade\` in the main checkout."
@@ -788,8 +882,9 @@ cmd_check() {
   fi
   local twaits="${T_WAITS:-}"; [ -n "$task" ] || twaits=""
 
-  # 1. gate on this exact code
-  if [ -f "$TEAM/gates/$tree.pass" ]; then ok "gate passed on this exact code: $(head -1 "$TEAM/gates/$tree.pass")"
+  # 1. gate on this exact code (LOCAL_GATE=off: CI on the pull request is the gate instead)
+  if [ "$LOCAL_GATE" = off ]; then info "local gate off (LOCAL_GATE=off): CI on the pull request is the gate"
+  elif [ -f "$TEAM/gates/$tree.pass" ]; then ok "gate passed on this exact code: $(head -1 "$TEAM/gates/$tree.pass")"
   else bad "no gate pass for this exact code (tree ${tree:0:10}). Run studio gate where it's checked out." "gate pass"; fi
   local behind; behind=$(git -C "$ROOT" rev-list --count "$c..$MAIN_BRANCH")
   [ "$behind" -gt 0 ] && info "$behind commit(s) behind $MAIN_BRANCH: the merged result gets its own gate after merging"
@@ -831,7 +926,9 @@ cmd_check() {
   if [ -z "$tcmd" ] && git -C "$ROOT" show "$c:package.json" 2>/dev/null | jq -e '.scripts.typecheck' >/dev/null 2>&1; then
     tcmd="npm run -s typecheck"
   fi
-  if [ -z "$tcmd" ]; then
+  if [ "$LOCAL_GATE" = off ]; then
+    [ -n "$tcmd" ] && info "typecheck left to CI (LOCAL_GATE=off)"
+  elif [ -z "$tcmd" ]; then
     info "typecheck: this project doesn't define one"
   else
     if [ ! -f "$rec" ] && [ "$quick" = 0 ]; then
@@ -932,6 +1029,40 @@ pr_check() { # pr_check <commit>
   else later "the reviewer's approval of #$prn" "review approval"; fi
 }
 
+cmd_lead() {
+  load_config
+  [ "$FLOW" = pr ] || die "leads are for the pr flow; in the direct flow the main checkout's session is the orchestrator"
+  local f="$TEAM/leads" sid="${2:-${CLAUDE_CODE_SESSION_ID:-}}" tmp
+  touch "$f"
+  case "${1:-list}" in
+    add)
+      [ -n "$sid" ] || die "usage: studio lead add <session id> (or run studio lead add in the lead session itself)"
+      case "$sid" in *[!A-Za-z0-9_-]*) die "a session id is letters, digits, - and _" ;; esac
+      grep -qxF -- "$sid" "$f" || echo "$sid" >> "$f"
+      echo "Lead: $sid. Every other session is an owner." ;;
+    rm)
+      [ -n "${2:-}" ] || die "usage: studio lead rm <session id>"
+      tmp=$(mktemp); grep -vxF -- "$2" "$f" > "$tmp"; cat "$tmp" > "$f"; rm -f "$tmp"
+      echo "Removed lead $2" ;;
+    list) if [ -s "$f" ]; then cat "$f"; else echo "No leads yet: every session is an owner. In the lead session, run: studio lead add"; fi ;;
+    *) die "usage: studio lead add|rm|list [<session id>]" ;;
+  esac
+}
+
+cmd_import_prs() {
+  load_config
+  command -v gh >/dev/null 2>&1 || die "gh (the GitHub CLI) isn't installed"
+  local n head title added=0 list
+  list=$(cd "$ROOT" && gh pr list --state open --base "$MAIN_BRANCH" --limit 100 --json number,headRefName,title \
+    --jq '.[] | [.number, .headRefName, .title] | @tsv') || die "gh pr list failed"
+  while IFS=$'\t' read -r n head title; do
+    [ -n "$n" ] || continue
+    grep -q "^| pr-$n |" "$TEAM/tasks.md" 2>/dev/null && continue
+    "$0" task add "pr-$n" "#$n $title ($head)" >/dev/null && added=$((added + 1))
+  done <<< "$list"
+  echo "Added $added open pull request(s) to the task list as pr-<number>. See: studio task list"
+}
+
 sub="${1:-}"; shift || true
 case "$sub" in
   role) studio_role "${1:-$PWD}" ;;
@@ -948,5 +1079,7 @@ case "$sub" in
   task) cmd_task "$@" ;;
   review) cmd_review "$@" ;;
   check) cmd_check "$@" ;;
-  *) sed -n '2,23p' "$0"; exit 1 ;;
+  lead) cmd_lead "$@" ;;
+  import-prs) cmd_import_prs ;;
+  *) sed -n '2,/^set -uo/p' "$0" | sed '$d'; exit 1 ;;
 esac

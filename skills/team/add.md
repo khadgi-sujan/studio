@@ -24,8 +24,10 @@ Fill in `templates/owner-brief.md` from this skill's base directory, replacing e
     - `PUSH_RULE`: `**Never push.** Pushing is blocked for owner sessions. The orchestrator merges your work.`
     - `PUSH_STEP`: `Don't push. The orchestrator merges straight from your branch.`
   - **pr**:
-    - `PUSH_RULE`: `**Push only your own branch.** This repo ships through pull requests. You push your own branch, by name, and open its pull request. Never push {{MAIN}} or another session's branch, never force-push, and never merge or approve a pull request. The orchestrator merges it once CI is green and the reviewer approves.`
-    - `PUSH_STEP`: `Push your branch and open its pull request: \`git push -u origin <your branch>\` (\`git branch --show-current\` names it), then \`gh pr create --base {{MAIN}} --head <your branch> --fill\` the first time. Later pushes update the same pull request. Put its link in your DONE report. If the reviewer asks for changes, the orchestrator forwards them: fix, gate, push, and report DONE again.`
+    - `PUSH_RULE`: `**Push your branch, never {{MAIN}}.** This repo ships through pull requests. Push your own branch by name (no go needed) and open its pull request. Never push {{MAIN}}. Force only with \`--force-with-lease\`, and only on your own branch. Never merge or approve a pull request: a lead merges it once CI is green and the reviewer approves.`
+    - `PUSH_STEP`: `Push your branch and open its pull request: \`git push -u origin <your branch>\` (\`git branch --show-current\` names it), then \`gh pr create --base {{MAIN}} --head <your branch> --fill\` the first time. Later pushes update the same pull request. Put its link in your DONE report. If the reviewer asks for changes, the orchestrator forwards them: fix, push, and report DONE again. CI on the pull request is the gate.`
+
+If `ROOT/.team/brief-extra.md` exists, add its text at the end of the brief under a `## Project rules` heading. It's where the user keeps rules for this project that every owner needs.
 
 Save the filled brief to `ROOT/.team/briefs/<area>.md`.
 

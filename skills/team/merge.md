@@ -55,11 +55,13 @@ It stops the server on DEV_PORT, runs CLEAN_BEFORE_DEV, starts DEV_COMMAND in RO
 Two lines at most: what's now on `localhost:<DEV_PORT>` and where to look (a path on that port). Mention anything that's waiting on them.
 
 ## Pull request flow (FLOW=pr): steps 2 and 3
-Here "merge" means merging the owner's approved pull request on GitHub. You never push, and you never `git merge` on main (the hook refuses both).
+Here "merge" means merging the owner's approved pull request on GitHub. Merging happens on GitHub only. You never push main, and git never changes the main folder: no commit, merge, stash, reset or add there (the hook refuses them). It may hold the user's local-only, uncommitted files.
 
 **Check.** `studio check <sha>` also checks the pull request: it's open against main, its head is exactly `<sha>` (pushed), CI is green, and the review is approved.
 - **CI still running** or **no approving review yet** shows as WAITING. Leave it. Don't chase the reviewer.
 - **CI failed**, **the reviewer asked for changes**, **not pushed** or **no pull request** are FIX lines. Send them to the owner. For requested changes, include the reviewer's comments (`gh pr view <n> --comments`).
+
+With `LOCAL_GATE=off` (the default in this flow), CI on the pull request is the gate: `studio check` doesn't ask for a local `studio gate` or typecheck.
 
 **Merge**, only on READY TO MERGE, with the approver's words in the subject:
 ```bash
@@ -67,11 +69,14 @@ gh pr merge <n> --merge --match-head-commit <sha> --subject "Merge <area> #<n>: 
 ```
 Use `--squash` or `--rebase` instead of `--merge` if that's how the repo merges (see `decisions.md`). `--match-head-commit` makes sure GitHub merges exactly the code you checked. Never `--admin` and never `--auto` (the hook refuses both): branch protection decides. If GitHub refuses the merge, tell the user why in one line. Don't work around it.
 
-**Bring main home** in ROOT, then gate once per batch:
+**`APPROVAL=github`** in `.team/config` means the user's standing rule is in `decisions.md`, in their words (for example "merge approved pull requests right away"). Then an approved GitHub review is the approval: leave the quote out, and say in the subject where the approval came from (`(approved on GitHub; standing rule in decisions.md)`). Only the user sets this, never a session on its own.
+
+**Bring main home**, only by fast-forward:
 ```bash
 git pull --ff-only origin <MAIN>
-studio gate
 ```
-If the pull can't fast-forward, someone committed on main in ROOT: stop and tell the user. If the gate fails, the change is already merged on GitHub: don't reset. Tell the user, and route the fix to the owner as a new pull request (or a revert pull request, on the user's go).
+If it can't fast-forward (local changes in the way, or another branch checked out), skip it and tell the user in one line. Never stash, reset, add or check anything out to make it work.
 
-Then go on with step 4 (restart the dev server), 5 (board) and 6.
+Only with `LOCAL_GATE=on`: run `studio gate` once per batch. If it fails, the change is already merged on GitHub, so don't reset. Tell the user, and route the fix to the owner as a new pull request (or a revert pull request, on the user's go).
+
+Then go on with step 4 (only with `MANAGE_DEV=yes`: by default in this flow the user runs their own dev server, and Studio never restarts or stops it), 5 (board) and 6.

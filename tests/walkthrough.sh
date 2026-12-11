@@ -100,7 +100,7 @@ say "/team ship — without a go, the push is refused"
 run "$DIR" "git push origin main"
 run "$DIR" "git add .team/board.md"
 
-say "Pull request mode — FLOW='pr' in .team/config: owners push their own branch only, the orchestrator never pushes"
+say "Pull request mode — FLOW='pr' in .team/config: sessions push branches by name without a go; nobody pushes main"
 sed -i '' "s/^FLOW=.*/FLOW='pr'/" .team/config
 rm -rf "$DIR.origin.git"; git init -q --bare "$DIR.origin.git"; git remote add origin "$DIR.origin.git"
 run "$W" "git push -q -u origin team-core"
