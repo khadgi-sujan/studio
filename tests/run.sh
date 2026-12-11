@@ -35,6 +35,7 @@ echo "helper"
 check "role is none before setup" '[ "$("$STUDIO" role "$R")" = none ]'
 check "hooks ignore non-Studio projects" '! denied guard.sh "$R" "git push origin main"'
 "$STUDIO" init --main main --dev "npm run dev" --build "npm run build" --test "npm test" --port 4311 --approver Alex >/dev/null
+check "init sets FLOW=direct by default" 'grep -q "^FLOW='"'"'direct'"'"'" "$R/.team/config"'
 check "init creates the board" '[ -f "$R/.team/board.md" ] && [ -f "$R/.team/config" ] && [ -f "$R/.team/decisions.md" ]'
 check ".team is git-ignored" '[ -z "$(git status --porcelain)" ]'
 check "role is orchestrator in main checkout" '[ "$("$STUDIO" role "$R")" = orchestrator ]'
@@ -302,8 +303,8 @@ git init -q -b main && echo x > f && git add f && git commit -qm init
 rm -rf .claude
 awk '/^# Sessions compact in place/{print "# When a session'"'"'s context has grown this many tokens past its starting size, Studio nudges it to"; next}
      /^# Sessions start around/{print "# hand off to a fresh session. (Sessions start big with many tools installed; only growth counts.)"; next}
-     /^COMPACT_AT=/{print "HANDOFF_AFTER=150000"; next} {print}' .team/config > c.tmp && mv c.tmp .team/config
-check "old-style config has HANDOFF_AFTER" 'grep -q "^HANDOFF_AFTER=" .team/config'
+     /^COMPACT_AT=/{print "HANDOFF_AFTER=150000"; next} /^FLOW=/ || /^# How work reaches/ || /^# pr: owners push/ {next} {print}' .team/config > c.tmp && mv c.tmp .team/config
+check "old-style config has HANDOFF_AFTER and no FLOW" 'grep -q "^HANDOFF_AFTER=" .team/config && ! grep -q "FLOW" .team/config'
 rm .team/tasks.md
 awk '/^## TASKS/{skip=1; next} skip && /^## /{skip=0} !skip' .team/board.md > b.tmp && mv b.tmp .team/board.md
 check "old-style board has no task list" '! grep -q "^## TASKS" .team/board.md'
@@ -312,6 +313,7 @@ check "upgrade adds the task list and a TASKS section before WAITING ON" '[ -f .
 "$STUDIO" task add first "first task" >/dev/null
 "$STUDIO" upgrade >/dev/null
 check "re-running upgrade keeps tasks and adds no second section" 'grep -q "| first |" .team/tasks.md && [ "$(grep -c "^## TASKS" .team/board.md)" = 1 ]'
+check "upgrade adds FLOW=direct, once" '[ "$(grep -c "^FLOW=" .team/config)" = 1 ] && grep -q "^FLOW='"'"'direct'"'"'" .team/config'
 check "upgrade swaps HANDOFF_AFTER for COMPACT_AT" 'grep -q "^COMPACT_AT=270000" .team/config && ! grep -q "HANDOFF_AFTER\|hand off to a fresh" .team/config'
 check "upgrade writes the window, keeping other local settings" '[ "$(jq -r .env.CLAUDE_CODE_AUTO_COMPACT_WINDOW .claude/settings.local.json)" = 270000 ]'
 echo '{"permissions":{"allow":["Bash(ls)"]}}' > .claude/settings.local.json
@@ -323,6 +325,81 @@ sed -i "" "s/^COMPACT_AT=.*/COMPACT_AT=50000/" .team/config
 check "COMPACT_AT under 100k is refused" '! "$STUDIO" upgrade >/dev/null 2>&1'
 cd "$R" || exit 1
 check "status shows the merge" 'printf "%s" "$s" | grep -q "Merge ui"'
+
+echo "pull request flow (FLOW=pr)"
+P="$T/prflow"; mkdir -p "$P"; cd "$P" || exit 1
+git init -q -b main && echo x > f && git add f && git commit -qm init
+git init -q --bare "$T/origin.git" && git remote add origin "$T/origin.git" && git push -q origin main 2>/dev/null
+git remote set-head origin main
+check "init refuses an unknown flow" '! "$STUDIO" init --main main --port 4888 --approver Alex --flow sometimes >/dev/null 2>&1'
+"$STUDIO" init --main main --build "node -e 0" --port 4888 --approver Alex --flow pr >/dev/null
+check "init --flow pr writes FLOW=pr" 'grep -q "^FLOW='"'"'pr'"'"'" .team/config'
+git worktree add -q "$P/wt/ui" -b team-ui main; git worktree add -q "$P/wt/api" -b team-api main
+WP="$P/wt/ui"
+pushok() { ! denied guard.sh "$WP" "$1"; }
+pushno() { denied guard.sh "$WP" "$1"; }
+check "pr: owner pushes its own branch" 'pushok "git push -u origin team-ui" && pushok "git push origin team-ui:team-ui" && pushok "git push --set-upstream origin team-ui 2>&1 | tail -3"'
+check "pr: owner never pushes main" 'pushno "git push origin main" && pushno "git push -u origin main"'
+check "pr: owner never pushes HEAD (or HEAD:main)" 'pushno "git push origin HEAD" && pushno "git push origin HEAD:main" && pushno "git push -u origin HEAD:team-ui"'
+check "pr: owner never pushes its branch onto main" 'pushno "git push origin team-ui:main" && pushno "git push origin refs/heads/team-ui:refs/heads/main" && pushno "git push origin team-ui:refs/heads/main"'
+check "pr: no forced pushes" 'pushno "git push origin +team-ui" && pushno "git push origin +team-ui:team-ui" && pushno "git push -f origin team-ui" && pushno "git push --force origin team-ui" && pushno "git push --force-with-lease origin team-ui"'
+check "pr: no --all, --mirror, --tags, --delete" 'pushno "git push --all origin" && pushno "git push --mirror origin" && pushno "git push --tags origin" && pushno "git push origin --delete team-ui" && pushno "git push origin :team-ui"'
+check "pr: owner never pushes another session's branch" 'pushno "git push origin team-api" && pushno "git push origin team-ui:team-api"'
+check "pr: one plain refspec, on a known remote" 'pushno "git push" && pushno "git push origin" && pushno "git push origin team-ui main" && pushno "git push $T/origin.git team-ui" && pushno "git push origin \"*\""'
+check "pr: no git -C or -c tricks" 'pushno "git -C $P push origin main" && pushno "git -C $WP push origin team-ui" && pushno "git -c remote.origin.mirror=true push origin team-ui"'
+check "pr: a second push in the same command is checked too" 'pushno "git push origin team-ui && git push origin main" && pushno "git push origin team-ui; git push origin HEAD:main"'
+check "pr: a push hidden in bash -c is refused" 'pushno "bash -c \"git push origin main\"" && pushno "eval '"'"'git push origin main'"'"'"'
+check "pr: a commit message that mentions push is fine" 'pushok "git commit -m \"fix push button\""'
+git -C "$P" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/team-ui
+check "pr: an owner on the remote's default branch can't push it" 'pushno "git push origin team-ui"'
+git -C "$P" remote set-head origin main
+check "pr: owners open pull requests but never merge or approve" '! denied guard.sh "$WP" "gh pr create --base main --head team-ui --fill" && denied guard.sh "$WP" "gh pr merge 7 --merge" && denied guard.sh "$WP" "gh pr review 7 --approve" && denied guard.sh "$WP" "gh repo sync"'
+check "pr: the orchestrator never pushes, even with a go" '"$STUDIO" go '"'"'Alex: "yes"'"'"' >/dev/null && denied guard.sh "$P" "git push origin main" && denied guard.sh "$P" "git push origin team-ui"'
+check "pr: no local merges on main; fast-forward pulls are fine" 'denied guard.sh "$P" "git merge --no-ff team-ui -m \"Merge ui (Alex: \\\"sure\\\")\"" && ! denied guard.sh "$P" "git pull --ff-only origin main" && ! denied guard.sh "$P" "git merge --ff-only origin/main"'
+check "pr: gh pr merge needs the approver's quote" 'denied guard.sh "$P" "gh pr merge 7 --merge"'
+check "pr: gh pr merge never --admin or --auto" 'denied guard.sh "$P" "gh pr merge 7 --merge --admin --subject \"Merge ui #7 (Alex: \\\"sure\\\")\"" && denied guard.sh "$P" "gh pr merge 7 --auto --merge --subject \"Merge ui #7 (Alex: \\\"sure\\\")\""'
+check "pr: gh pr merge with the quote is allowed" '! denied guard.sh "$P" "gh pr merge 7 --merge --match-head-commit abc --subject \"Merge ui #7: x (Alex: \\\"sure\\\")\""'
+check "pr: no approving, and no merging through the API" 'denied guard.sh "$P" "gh pr review 7 -a" && denied guard.sh "$P" "gh api -X PUT repos/o/r/pulls/7/merge"'
+
+# studio check reads the pull request through gh (a stand-in here)
+mkdir -p "$T/bin"
+cat > "$T/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+[ "$1 $2" = "pr view" ] && [ -f "$FAKE_PR" ] && { cat "$FAKE_PR"; exit 0; }
+echo "no pull requests found" >&2; exit 1
+EOF
+chmod +x "$T/bin/gh"
+export FAKE_PR="$T/pr.json"
+cd "$WP" && echo ui > ui.txt && git add ui.txt && git commit -qm "ui: thing" && "$STUDIO" gate >/dev/null
+C=$(git rev-parse HEAD)
+pr() { # pr <head> <state> <review decision> <check-rollup json>
+  jq -n --arg h "$1" --arg s "$2" --arg d "$3" --argjson r "$4" \
+    '{number:7, url:"https://example.test/pull/7", state:$s, baseRefName:"main", headRefOid:$h, mergeable:"MERGEABLE", reviewDecision:$d, latestReviews:[], statusCheckRollup:$r}' > "$FAKE_PR"
+}
+pcheck() { PATH="$T/bin:$PATH" "$STUDIO" check "$@"; }
+rm -f "$FAKE_PR"; out=$(pcheck); rc=$?
+check "pr check: no pull request is a fix-first" '[ $rc = 1 ] && printf "%s" "$out" | grep -q "no pull request for team-ui"'
+pr 0000000000000000000000000000000000000000 OPEN APPROVED '[]'; out=$(pcheck); rc=$?
+check "pr check: a pull request behind the commit says push" '[ $rc = 1 ] && printf "%s" "$out" | grep -q "Push the branch (git push origin team-ui)"'
+pr "$C" OPEN "" '[{"name":"build","status":"IN_PROGRESS","conclusion":""}]'; out=$(pcheck); rc=$?
+check "pr check: CI running and no review yet is WAITING" '[ $rc = 2 ] && printf "%s" "$out" | grep -q "CI still running on #7" && printf "%s" "$out" | grep -q "^WAITING — .*review approval"'
+pr "$C" OPEN APPROVED '[{"name":"build","status":"COMPLETED","conclusion":"FAILURE"},{"context":"lint","state":"SUCCESS"}]'; out=$(pcheck); rc=$?
+check "pr check: failed CI is a fix-first, by name" '[ $rc = 1 ] && printf "%s" "$out" | grep -q "CI failed on #7: build$"'
+pr "$C" OPEN CHANGES_REQUESTED '[{"name":"build","status":"COMPLETED","conclusion":"SUCCESS"}]'; out=$(pcheck); rc=$?
+check "pr check: requested changes are a fix-first" '[ $rc = 1 ] && printf "%s" "$out" | grep -q "the reviewer asked for changes on #7"'
+pr "$C" MERGED APPROVED '[]'; out=$(pcheck); rc=$?
+check "pr check: a closed or merged pull request isn't ready" '[ $rc = 1 ] && printf "%s" "$out" | grep -q "#7 is MERGED, not open"'
+pr "$C" OPEN APPROVED '[{"name":"build","status":"COMPLETED","conclusion":"SUCCESS"},{"context":"ci/x","state":"SUCCESS"}]'; out=$(pcheck); rc=$?
+check "pr check: green CI and an approved review is READY, with the merge command" '[ $rc = 0 ] && printf "%s" "$out" | grep -q "ok       CI green on #7 (2 check(s))" && printf "%s" "$out" | grep -q "^READY TO MERGE — .*gh pr merge 7 --match-head-commit $C"'
+out=$(cd "$P" && pcheck "$C"); rc=$?
+check "pr check: the orchestrator gets the same verdict from the main checkout" '[ $rc = 0 ] && printf "%s" "$out" | grep -q "^READY TO MERGE"'
+unset FAKE_PR
+
+# direct flow is unchanged: owners still never push, even their own branch
+sed -i "" "s/^FLOW=.*/FLOW='direct'/" "$P/.team/config"
+check "direct: owner push of its own branch is still blocked" 'denied guard.sh "$WP" "git push -u origin team-ui"'
+check "direct: studio check doesn't look for a pull request" '! (cd "$P" && "$STUDIO" check "$C") | grep -q "pull request"'
+cd "$R" || exit 1
 
 echo
 echo "$PASS passed, $FAIL failed"

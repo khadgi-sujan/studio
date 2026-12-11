@@ -13,7 +13,7 @@ Type these in the orchestrator session: a session **you open yourself** in the p
 
 | You type | What happens |
 |---|---|
-| `/team setup` | Studio looks at the project and confirms the dev, build and test commands, your port, and who approves, in one question. It then proposes a team (a few areas, each owning certain files) for you to adjust, and creates `.team/`. |
+| `/team setup` | Studio looks at the project and confirms the dev, build and test commands, your port, and who approves, in one question. It asks whether the repo ships through pull requests. It then proposes a team (a few areas, each owning certain files) for you to adjust, and creates `.team/`. |
 | `/team add <area>` | Starts an owner session for that area, in its own worktree, with a brief: what it owns, the rules, where the board is, how to hand work back. You can add the task too: `/team add ui make the header sticky`. |
 | `/team merge <commit>` | Puts an owner's finished work onto main. Studio first checks the work is ready (`studio check`) and that you approved (quoting your words), then merges, runs the build and the tests, restarts your dev server, and updates the board. |
 | `/team status` | What's merged, what's in flight, what's stale, what's waiting on you, and how big each session's context is. |
@@ -40,9 +40,28 @@ You only ever look at one address, `localhost:<your port>`. It always shows main
 | Board stays private | Nothing in `.team/` can be committed. |
 | Approval in merge messages | A merge on main is refused unless its message quotes your approval. |
 
+In the pull request flow, a few guards change: see below.
+
 The guards only act in projects where `/team setup` has run. Everywhere else, Studio stays out of the way.
 
 The guards prevent accidents; they can't stop a determined session. A session could still record a go you never gave, so the rules in the skill do the rest.
+
+## Pull request mode
+
+For a repo that ships only through reviewed pull requests, with CI and a human reviewer. `/team setup` asks "Does this repo ship through pull requests?" and suggests yes when `gh` works and the main branch is protected. The answer is one line in `.team/config`: `FLOW='pr'` (or `FLOW='direct'`, the default, which is everything above).
+
+What changes in pr mode:
+
+- **Owners push their own branch and open a pull request.** Only their own branch, by name (`git push -u origin <their branch>`). Never main, never another session's branch, never `HEAD:main`, never forced, never `--all`, `--mirror`, `--tags` or `--delete`. They never merge or approve a pull request.
+- **`studio check` reads the pull request too.** READY needs everything it checked before, plus: the pull request is open against main at exactly the checked commit, CI is green, and the review is approved. Running CI or a missing review shows as WAITING. Failed CI or requested changes go back to the owner.
+- **Merging is `gh pr merge`.** The orchestrator merges only on READY and with your approval quoted in the merge subject, like a local merge. It passes `--match-head-commit`, so GitHub merges exactly the checked code. Never `--admin`, never `--auto`: branch protection decides. Then it pulls main into the main checkout (`git pull --ff-only`) and restarts your dev server.
+- **Merging is the release.** The orchestrator never pushes. `/team ship` says so, and watches the deploy and checks the live site if a deploy check is set up.
+
+What you type is the same: `/team add <area>` to start owners, `/team merge <commit>` once an owner reports DONE (Studio waits for CI and the reviewer), and `/team status` to see what's waiting on whom.
+
+The guards are a safety net for mistakes. Branch protection on GitHub is still what really keeps main safe, so keep it on.
+
+To switch an existing project: run `/team upgrade` (it adds `FLOW='direct'` if it's missing), then set `FLOW='pr'` in `.team/config`. `upgrade.md` has the one line to send working owners.
 
 ## Keeping usage down
 
@@ -66,7 +85,7 @@ In the orchestrator, type `/team upgrade`. It runs `studio upgrade` (swaps `HAND
 - `skills/team/`: the `/team` instructions (one file per action, read only when needed) and templates for the board and the owner brief.
 - `hooks/hooks.json` and `scripts/`: the guards and the context watcher (the reminder, what the summary keeps, the re-read after compacting).
 - `bin/studio`: a small helper Claude runs (`studio gate`, `studio log`, `studio dev restart`, …). You never need to run it yourself.
-- `tests/run.sh`: a self-test of the helper, every guard and the compaction hooks (71 checks).
+- `tests/run.sh`: a self-test of the helper, every guard (both flows) and the compaction hooks (153 checks).
 - `tests/walkthrough.sh`: a scripted setup → add → merge → status run on a throwaway project.
 
 ## Desktop app first

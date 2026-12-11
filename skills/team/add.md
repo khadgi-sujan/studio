@@ -19,6 +19,13 @@ Fill in `templates/owner-brief.md` from this skill's base directory, replacing e
 - `OWNS` is the purpose plus a bullet list of paths/topics.
 - `OWNER_PORT` is DEV_PORT + 100 + the area's row number in OWNERSHIP, so each owner gets its own port.
 - `TASK` is the first task, with the user's words quoted. If a handoff note exists, add "Start by reading `ROOT/.team/handoffs/<area>.md`."
+- `PUSH_RULE` and `PUSH_STEP` depend on FLOW in config:
+  - **direct** (or no FLOW):
+    - `PUSH_RULE`: `**Never push.** Pushing is blocked for owner sessions. The orchestrator merges your work.`
+    - `PUSH_STEP`: `Don't push. The orchestrator merges straight from your branch.`
+  - **pr**:
+    - `PUSH_RULE`: `**Push only your own branch.** This repo ships through pull requests. You push your own branch, by name, and open its pull request. Never push {{MAIN}} or another session's branch, never force-push, and never merge or approve a pull request. The orchestrator merges it once CI is green and the reviewer approves.`
+    - `PUSH_STEP`: `Push your branch and open its pull request: \`git push -u origin <your branch>\` (\`git branch --show-current\` names it), then \`gh pr create --base {{MAIN}} --head <your branch> --fill\` the first time. Later pushes update the same pull request. Put its link in your DONE report. If the reviewer asks for changes, the orchestrator forwards them: fix, gate, push, and report DONE again.`
 
 Save the filled brief to `ROOT/.team/briefs/<area>.md`.
 

@@ -2,6 +2,8 @@
 
 Goal: get finished owner work onto the main branch safely. Approval, merge, gates, the user's server, board.
 
+If FLOW in `.team/config` is `pr`, do steps 2 and 3 as "Pull request flow" at the end of this file says. The other steps stay the same.
+
 ## 0. Approval
 You need the user's approval in their words, either:
 - something they said in this conversation that approves this work ("sure", "merge it", "looks good, ship it to main"), or
@@ -51,3 +53,25 @@ It stops the server on DEV_PORT, runs CLEAN_BEFORE_DEV, starts DEV_COMMAND in RO
 
 ## 6. Tell the user
 Two lines at most: what's now on `localhost:<DEV_PORT>` and where to look (a path on that port). Mention anything that's waiting on them.
+
+## Pull request flow (FLOW=pr): steps 2 and 3
+Here "merge" means merging the owner's approved pull request on GitHub. You never push, and you never `git merge` on main (the hook refuses both).
+
+**Check.** `studio check <sha>` also checks the pull request: it's open against main, its head is exactly `<sha>` (pushed), CI is green, and the review is approved.
+- **CI still running** or **no approving review yet** shows as WAITING. Leave it. Don't chase the reviewer.
+- **CI failed**, **the reviewer asked for changes**, **not pushed** or **no pull request** are FIX lines. Send them to the owner. For requested changes, include the reviewer's comments (`gh pr view <n> --comments`).
+
+**Merge**, only on READY TO MERGE, with the approver's words in the subject:
+```bash
+gh pr merge <n> --merge --match-head-commit <sha> --subject "Merge <area> #<n>: <one-line summary> (<APPROVER>: \"<their exact words>\")"
+```
+Use `--squash` or `--rebase` instead of `--merge` if that's how the repo merges (see `decisions.md`). `--match-head-commit` makes sure GitHub merges exactly the code you checked. Never `--admin` and never `--auto` (the hook refuses both): branch protection decides. If GitHub refuses the merge, tell the user why in one line. Don't work around it.
+
+**Bring main home** in ROOT, then gate once per batch:
+```bash
+git pull --ff-only origin <MAIN>
+studio gate
+```
+If the pull can't fast-forward, someone committed on main in ROOT: stop and tell the user. If the gate fails, the change is already merged on GitHub: don't reset. Tell the user, and route the fix to the owner as a new pull request (or a revert pull request, on the user's go).
+
+Then go on with step 4 (restart the dev server), 5 (board) and 6.

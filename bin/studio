@@ -11,13 +11,14 @@
 #   studio head              refresh the board's HEAD line
 #   studio gate [--force]    build (+ tests) on the exact committed code; skips code that already passed
 #   studio dev restart|stop|status   the user's one dev server (orchestrator only)
-#   studio go "<quote>"      record the user's go for ONE push (the push hook uses it up)
+#   studio go "<quote>"      record the user's go for ONE push (the push hook uses it up; direct flow)
 #   studio status            branches, gates, context sizes, tasks ready and blocked (used by /team status)
 #   studio task add|start|ready|done|wait|unwait|rm|list   the task list in .team/tasks.md (studio task help)
 #   studio review <security|design|qa> pass|fail <commit> [--task id] [--pins branch] [note]
 #                            record a reviewer's verdict (and the test pins branch it names)
 #   studio check [<commit>] [--quick]   before a merge (and before an owner's DONE): gate, pins, reviews,
 #                            waits, not already on main, typecheck. One verdict: ready, or what's missing.
+#                            In the pr flow it also checks the pull request: pushed, CI green, review approved.
 set -uo pipefail
 
 die() { echo "studio: $*" >&2; exit 1; }
@@ -49,6 +50,7 @@ load_config() {
   : "${MAIN_BRANCH:=main}" "${DEV_PORT:=3000}" "${APPROVER:=the approver}"
   : "${BUILD_COMMAND:=}" "${TEST_COMMAND:=}" "${DEV_COMMAND:=}" "${CLEAN_BEFORE_DEV:=}"
   : "${LOG_KEEP:=40}" "${COMPACT_AT:=270000}" "${TYPECHECK_COMMAND:=}" "${REVIEW_KINDS:=security design qa}"
+  : "${FLOW:=direct}"
 }
 
 # Keep a path out of git through .git/info/exclude, without touching the project's .gitignore.
@@ -119,7 +121,7 @@ cmd_head() {
 }
 
 cmd_init() {
-  local root dev="" test="" build="" port="3000" approver="" main="" clean="" project=""
+  local root dev="" test="" build="" port="3000" approver="" main="" clean="" project="" flow="direct"
   root=$(studio_root "$PWD") || die "not inside a git repository (run git init first)"
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -131,10 +133,12 @@ cmd_init() {
       --main) main="$2"; shift 2 ;;
       --clean) clean="$2"; shift 2 ;;
       --project) project="$2"; shift 2 ;;
+      --flow) flow="$2"; shift 2 ;;
       *) die "unknown flag $1" ;;
     esac
   done
   [ -n "$approver" ] || die "--approver is required"
+  case "$flow" in direct|pr) ;; *) die "--flow is direct or pr" ;; esac
   [ -n "$main" ] || main=$(git -C "$root" symbolic-ref --short HEAD 2>/dev/null || echo main)
   [ -n "$project" ] || project=$(basename "$root")
   local team="$root/.team" tpl
@@ -159,6 +163,9 @@ BUILD_COMMAND=$(q "$build")
 CLEAN_BEFORE_DEV=$(q "$clean")
 # Whose quoted words approve merges and pushes.
 APPROVER=$(q "$approver")
+# How work reaches $main. direct: the orchestrator merges locally and pushes on a go.
+# pr: owners push their own branch and open a pull request; merging the approved pull request is the release.
+FLOW=$(q "$flow")
 # Sessions compact in place (summarize and carry on) when their context reaches this many tokens.
 # Sessions start around 115k with many tools installed. After changing it, run: studio upgrade
 COMPACT_AT=270000
@@ -181,7 +188,7 @@ EOF
   : > "$team/log-archive.md"
   TEAM="$team" REVIEW_KINDS="security design qa"; tasks_template > "$team/tasks.md"
   set_compact_window "$root" 270000
-  (cd "$root" && "$0" log studio "team set up (main: $main, server: localhost:$port)")
+  (cd "$root" && "$0" log studio "team set up (main: $main, server: localhost:$port, flow: $flow)")
   echo "Created $team"
 }
 
@@ -269,6 +276,12 @@ cmd_upgrade() {
     rm -f "$tmp"
     COMPACT_AT=270000
     echo "Config: replaced HANDOFF_AFTER (hand off to a new session) with COMPACT_AT=$COMPACT_AT (compact in place)."
+  fi
+  if ! grep -q '^FLOW=' "$cfg"; then
+    printf '%s\n' "# How work reaches $MAIN_BRANCH. direct: the orchestrator merges locally and pushes on a go." \
+      "# pr: owners push their own branch and open a pull request; merging the approved pull request is the release." \
+      "FLOW='direct'" >> "$cfg"
+    echo "Config: added FLOW='direct' (merge locally, push on a go: same as before)."
   fi
   mkdir -p "$TEAM"/{briefs,handoffs,gates,logs,context}
   if [ ! -f "$TEAM/tasks.md" ]; then
@@ -854,6 +867,10 @@ cmd_check() {
     fi
   fi
 
+  # 5. the pull request (pr flow): pushed as this exact commit, CI green, the review approved
+  local prn=""
+  [ "$FLOW" = pr ] && pr_check "$c"
+
   echo
   if [ -n "$fix" ]; then
     echo "NOT READY — fix first: $fix.${wait:+ Also waiting on: $wait.}"
@@ -862,8 +879,57 @@ cmd_check() {
     echo "WAITING — everything else is in place; still waiting on: $wait."
     return 2
   fi
+  if [ -n "$prn" ]; then
+    echo "READY TO MERGE — $short${task:+ (task $task)}, pull request #$prn. Merge it with gh pr merge $prn --match-head-commit $c. After merging: studio task done ${task:-<id>}$lands"
+    return 0
+  fi
   echo "READY TO MERGE — $short${task:+ (task $task)}. After merging: studio task done ${task:-<id>}$lands"
   return 0
+}
+
+# Part of studio check in the pr flow. Uses cmd_check's ok/bad/later/info and sets prn.
+pr_check() { # pr_check <commit>
+  local c="$1" br pr state base head mergeable decision approvals counts nok nwait nfail failed
+  br=$(git -C "$ROOT" for-each-ref --points-at "$c" --format='%(refname:short)' refs/heads | grep -vxF "$MAIN_BRANCH" | head -1)
+  if [ -z "$br" ]; then
+    bad "no branch points at ${c:0:8}, so there's no pull request to check" "pull request"; return
+  fi
+  if ! command -v gh >/dev/null 2>&1; then
+    bad "gh (the GitHub CLI) isn't installed, and the pr flow needs it" "gh"; return
+  fi
+  if ! pr=$(cd "$ROOT" && gh pr view "$br" --json number,url,state,baseRefName,headRefOid,mergeable,reviewDecision,latestReviews,statusCheckRollup 2>/dev/null) \
+     || [ -z "$(printf '%s' "$pr" | jq -r '.number // empty' 2>/dev/null)" ]; then
+    bad "no pull request for $br. Push it (git push -u origin $br) and open one (gh pr create --base $MAIN_BRANCH --head $br --fill)" "pull request"; return
+  fi
+  prn=$(printf '%s' "$pr" | jq -r .number)
+  state=$(printf '%s' "$pr" | jq -r '.state // ""')
+  base=$(printf '%s' "$pr" | jq -r '.baseRefName // ""')
+  head=$(printf '%s' "$pr" | jq -r '.headRefOid // ""')
+  mergeable=$(printf '%s' "$pr" | jq -r '.mergeable // ""')
+  decision=$(printf '%s' "$pr" | jq -r '.reviewDecision // ""')
+  approvals=$(printf '%s' "$pr" | jq '[.latestReviews[]? | select(.state == "APPROVED")] | length')
+  info "pull request #$prn: $(printf '%s' "$pr" | jq -r '.url // ""')"
+  if [ "$state" != OPEN ]; then bad "pull request #$prn is $state, not open" "an open pull request"; prn=""; return; fi
+  [ "$base" = "$MAIN_BRANCH" ] || bad "pull request #$prn targets $base, not $MAIN_BRANCH" "pull request base"
+  if [ "$head" != "$c" ]; then
+    bad "pull request #$prn is at ${head:0:8}, not ${c:0:8}. Push the branch (git push origin $br)" "push"
+  fi
+  [ "$mergeable" = CONFLICTING ] && bad "pull request #$prn conflicts with $MAIN_BRANCH. Sync (git merge $MAIN_BRANCH), gate, and push" "conflicts"
+  # Each check is ok, still running, or failed. Check runs have status/conclusion; commit statuses have state.
+  counts=$(printf '%s' "$pr" | jq -r '[.statusCheckRollup[]? | (.conclusion // .state // "") as $r | (.status // "") as $s
+      | if ($r | test("^(SUCCESS|NEUTRAL|SKIPPED)$")) then "ok"
+        elif ($r == "" or $r == "PENDING" or $r == "EXPECTED" or ($s != "" and $s != "COMPLETED")) then "wait"
+        else "fail" end] | "\(map(select(. == "ok")) | length) \(map(select(. == "wait")) | length) \(map(select(. == "fail")) | length)"')
+  read -r nok nwait nfail <<< "$counts"
+  if [ "$nfail" -gt 0 ]; then
+    failed=$(printf '%s' "$pr" | jq -r '[.statusCheckRollup[]? | select(((.conclusion // .state // "") | test("^(SUCCESS|NEUTRAL|SKIPPED|PENDING|EXPECTED)?$")) | not) | (.name // .context // "?")] | join(", ")')
+    bad "CI failed on #$prn: $failed" "CI"
+  elif [ "$nwait" -gt 0 ]; then later "CI still running on #$prn ($nwait check(s))" "CI"
+  elif [ "$nok" = 0 ]; then info "no CI checks reported on #$prn"
+  else ok "CI green on #$prn ($nok check(s))"; fi
+  if [ "$decision" = CHANGES_REQUESTED ]; then bad "the reviewer asked for changes on #$prn" "the reviewer's changes"
+  elif [ "$decision" = APPROVED ] || { [ -z "$decision" ] && [ "$approvals" -gt 0 ]; }; then ok "review approved on #$prn"
+  else later "the reviewer's approval of #$prn" "review approval"; fi
 }
 
 sub="${1:-}"; shift || true
