@@ -1,5 +1,5 @@
 {
-  "description": "Studio team guards: no pushes from owner threads, no dev-port use in threads, no committing .team/, quoted approval in merge messages, one push per go; a check when an owner reports DONE (studio check --quick); and compaction in place: a context-size reminder, summary instructions before compacting, and a re-read of the board after.",
+  "description": "Studio team guards (accident-stoppers that match command text; real enforcement is branch protection): no pushes from owner threads, one push per go, quoted approval in merge messages, no committing .team/, no dev-port use in threads, no hidden pushes or gh api merges; in the pull request flow, branches pushed by name (never main), merges only through gh pr merge (never --admin), and git never changes the main folder. Plus a check when an owner reports DONE (studio check --quick) and compaction in place: a context-size reminder, summary instructions before compacting, and a re-read of the board after.",
   "hooks": {
     "PreToolUse": [
       {

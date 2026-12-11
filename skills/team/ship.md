@@ -2,6 +2,8 @@
 
 Goal: push the main branch only on the user's explicit, fresh go. Then watch the deploy and smoke-test it.
 
+**Pull request flow (FLOW=pr in `.team/config`).** There's nothing to push: merging an approved pull request is the release, and the hook refuses any push to main. Tell the user that in one line. If DEPLOY_CHECK is set (or the user wants to set it now, one question), run step 4 (watch the deploy of the latest merge) and step 5 (smoke-test), then step 6 with "merged" instead of "shipped". Skip steps 1 to 3.
+
 ## 1. Get ready
 - Work in ROOT, on MAIN_BRANCH, with no uncommitted tracked changes.
 - See what would ship: `git fetch` and `git log --oneline origin/<MAIN>..<MAIN>`. If nothing is ahead, say so and stop.

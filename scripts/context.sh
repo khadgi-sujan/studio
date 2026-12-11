@@ -10,17 +10,18 @@
 #   aftercompact (SessionStart: compact)  tell the compacted session to re-read the board before acting
 set -uo pipefail
 STUDIO="$(cd "$(dirname "$0")/.." && pwd)/bin/studio"
+# shellcheck disable=SC1091
+. "$(dirname "$0")/config.sh"
 mode="${1:-record}"
 input=$(cat)
 cwd=$(printf '%s' "$input" | jq -r '.cwd // empty')
 tp=$(printf '%s' "$input" | jq -r '.transcript_path // empty')
 sid=$(printf '%s' "$input" | jq -r '.session_id // empty')
 [ -n "$cwd" ] && [ -d "$cwd" ] || cwd=$PWD
-role=$("$STUDIO" role "$cwd")
+role=$(STUDIO_SESSION="$sid" "$STUDIO" role "$cwd")
 [ "$role" = "none" ] && exit 0
 root=$("$STUDIO" root "$cwd")
-# shellcheck disable=SC1091
-. "$root/.team/config"
+read_config "$root/.team/config"
 : "${COMPACT_AT:=270000}" "${APPROVER:=the approver}" "${PROJECT:=$(basename "$root")}"
 NOTE_BEFORE=40000   # how long before COMPACT_AT the one-time reminder comes
 
@@ -35,6 +36,11 @@ to_tokens() {
   esac
 }
 window=$(to_tokens "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-}")
+# COMPACT_AT=off: the user turned Studio's window off. Record sizes for /team status, but never remind.
+if [ "$COMPACT_AT" = off ]; then
+  [ "$mode" = nudge ] && exit 0
+  COMPACT_AT=270000
+fi
 
 if [ "$role" = "orchestrator" ]; then
   key=main; who=orchestrator; note="$root/.team/handoffs/orchestrator.md"; brief=""

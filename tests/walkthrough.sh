@@ -55,6 +55,8 @@ sed -e 's/{{AREA}}/core/g' -e 's/{{PROJECT}}/testbed/g' -e 's/{{APPROVER}}/Alex/
     -e "s/{{PORT}}/$PORT/g" -e "s#{{ROOT}}#$DIR#g" -e "s/{{OWNER_PORT}}/$((PORT+101))/g" \
     -e 's#{{OWNS}}#The greeting logic and server: `src/`, `server.js`, `build.js`.#' \
     -e 's#{{TASK}}#Alex: "names with spaces around them should be trimmed"#' \
+    -e 's#{{PUSH_RULE}}#**Never push.** Pushing is blocked for owner sessions. The orchestrator merges your work.#' \
+    -e "s#{{PUSH_STEP}}#Don't push. The orchestrator merges straight from your branch.#" \
     "$PLUGIN/skills/team/templates/owner-brief.md" > .team/briefs/core.md
 echo "  brief: .team/briefs/core.md ($(wc -l < .team/briefs/core.md | tr -d ' ') lines)"
 git worktree add -q .claude/worktrees/core -b team-core main
@@ -97,6 +99,18 @@ studio status
 say "/team ship — without a go, the push is refused"
 run "$DIR" "git push origin main"
 run "$DIR" "git add .team/board.md"
+
+say "Pull request mode — FLOW='pr' in .team/config: sessions push branches by name without a go; nobody pushes main"
+sed -i '' "s/^FLOW=.*/FLOW='pr'/" .team/config
+rm -rf "$DIR.origin.git"; git init -q --bare "$DIR.origin.git"; git remote add origin "$DIR.origin.git"
+run "$W" "git push -q -u origin team-core"
+echo "  (allowed: its own branch, now on the remote: $(git -C "$DIR.origin.git" branch --list team-core | tr -d ' '))"
+run "$W" "git push origin HEAD:main"
+run "$W" "git push --force origin team-core"
+run "$DIR" "git push origin main"
+run "$DIR" "gh pr merge 1 --admin --merge"
+sed -i '' "s/^FLOW=.*/FLOW='direct'/" .team/config
+git remote remove origin; rm -rf "$DIR.origin.git"
 
 studio dev stop >/dev/null
 say "Board after the walkthrough ($DIR/.team/board.md)"

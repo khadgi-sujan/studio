@@ -9,10 +9,12 @@ ok()   { PASS=$((PASS+1)); echo "  ok   $1"; }
 bad()  { FAIL=$((FAIL+1)); echo "  FAIL $1"; }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 
-hook() { # hook <script> <cwd> <command-or-url> [field]
+hook() { # hook <script> <cwd> <command-or-url> [field]   (the session id is $SID, empty by default)
   local field="${4:-command}"
-  jq -n --arg c "$3" --arg d "$2" --arg f "$field" '{cwd:$d, tool_input:{($f):$c}}' | bash "$PLUGIN/scripts/$1"
+  jq -n --arg c "$3" --arg d "$2" --arg f "$field" --arg s "${SID:-}" '{cwd:$d, session_id:$s, tool_input:{($f):$c}}' \
+    | bash "$PLUGIN/scripts/$1"
 }
+unset CLAUDE_CODE_SESSION_ID STUDIO_SESSION   # the tests may run inside a Claude Code session
 denied() { hook "$@" | grep -q '"permissionDecision": *"deny"'; }
 
 T=$(cd "$(mktemp -d)" && pwd -P); trap 'lsof -ti tcp:4311 -sTCP:LISTEN 2>/dev/null | xargs kill -9 2>/dev/null; rm -rf "$T"' EXIT
@@ -35,6 +37,7 @@ echo "helper"
 check "role is none before setup" '[ "$("$STUDIO" role "$R")" = none ]'
 check "hooks ignore non-Studio projects" '! denied guard.sh "$R" "git push origin main"'
 "$STUDIO" init --main main --dev "npm run dev" --build "npm run build" --test "npm test" --port 4311 --approver Alex >/dev/null
+check "init sets FLOW=direct by default" 'grep -q "^FLOW='"'"'direct'"'"'" "$R/.team/config"'
 check "init creates the board" '[ -f "$R/.team/board.md" ] && [ -f "$R/.team/config" ] && [ -f "$R/.team/decisions.md" ]'
 check ".team is git-ignored" '[ -z "$(git status --porcelain)" ]'
 check "role is orchestrator in main checkout" '[ "$("$STUDIO" role "$R")" = orchestrator ]'
@@ -113,6 +116,16 @@ check "owner can't run Alex's server" '! (cd "$W" && "$STUDIO" dev restart >/dev
 out=$("$STUDIO" dev restart 2>&1)
 check "orchestrator restarts the dev server" 'printf "%s" "$out" | grep -q "Running: http://localhost:4311" && curl -s localhost:4311 | grep -q hi'
 "$STUDIO" dev stop >/dev/null
+check "dev stop frees the port and forgets the pid" '! lsof -ti tcp:4311 -sTCP:LISTEN >/dev/null && [ ! -f .team/logs/dev.pid ]'
+node -e "require('http').createServer((q,r)=>r.end('other')).listen(4311)" & FOREIGN=$!
+for i in $(seq 1 20); do lsof -ti tcp:4311 -sTCP:LISTEN >/dev/null && break; sleep 0.3; done
+out=$("$STUDIO" dev stop 2>&1); rc=$?
+check "dev stop leaves a server Studio didn't start alone" '[ $rc != 0 ] && printf "%s" "$out" | grep -q "didn.t start" && kill -0 $FOREIGN && curl -s localhost:4311 | grep -q other'
+out=$("$STUDIO" dev restart 2>&1); rc=$?
+check "dev restart won't take the port from it either" '[ $rc != 0 ] && kill -0 $FOREIGN && curl -s localhost:4311 | grep -q other'
+kill $FOREIGN; wait $FOREIGN 2>/dev/null
+printf '%s\n%s\n' "$$" "not the real start time" > .team/logs/dev.pid
+check "a reused pid isn't taken for Studio's server" '"$STUDIO" dev stop >/dev/null && kill -0 $$'
 
 echo "context and compaction"
 TP="$T/t.jsonl"
@@ -302,8 +315,8 @@ git init -q -b main && echo x > f && git add f && git commit -qm init
 rm -rf .claude
 awk '/^# Sessions compact in place/{print "# When a session'"'"'s context has grown this many tokens past its starting size, Studio nudges it to"; next}
      /^# Sessions start around/{print "# hand off to a fresh session. (Sessions start big with many tools installed; only growth counts.)"; next}
-     /^COMPACT_AT=/{print "HANDOFF_AFTER=150000"; next} {print}' .team/config > c.tmp && mv c.tmp .team/config
-check "old-style config has HANDOFF_AFTER" 'grep -q "^HANDOFF_AFTER=" .team/config'
+     /^COMPACT_AT=/{print "HANDOFF_AFTER=150000"; next} /^FLOW=/ || /^# How work reaches/ || /^# pr: owners push/ {next} {print}' .team/config > c.tmp && mv c.tmp .team/config
+check "old-style config has HANDOFF_AFTER and no FLOW" 'grep -q "^HANDOFF_AFTER=" .team/config && ! grep -q "FLOW" .team/config'
 rm .team/tasks.md
 awk '/^## TASKS/{skip=1; next} skip && /^## /{skip=0} !skip' .team/board.md > b.tmp && mv b.tmp .team/board.md
 check "old-style board has no task list" '! grep -q "^## TASKS" .team/board.md'
@@ -312,6 +325,7 @@ check "upgrade adds the task list and a TASKS section before WAITING ON" '[ -f .
 "$STUDIO" task add first "first task" >/dev/null
 "$STUDIO" upgrade >/dev/null
 check "re-running upgrade keeps tasks and adds no second section" 'grep -q "| first |" .team/tasks.md && [ "$(grep -c "^## TASKS" .team/board.md)" = 1 ]'
+check "upgrade adds FLOW=direct, once" '[ "$(grep -c "^FLOW=" .team/config)" = 1 ] && grep -q "^FLOW='"'"'direct'"'"'" .team/config'
 check "upgrade swaps HANDOFF_AFTER for COMPACT_AT" 'grep -q "^COMPACT_AT=270000" .team/config && ! grep -q "HANDOFF_AFTER\|hand off to a fresh" .team/config'
 check "upgrade writes the window, keeping other local settings" '[ "$(jq -r .env.CLAUDE_CODE_AUTO_COMPACT_WINDOW .claude/settings.local.json)" = 270000 ]'
 echo '{"permissions":{"allow":["Bash(ls)"]}}' > .claude/settings.local.json
@@ -323,6 +337,161 @@ sed -i "" "s/^COMPACT_AT=.*/COMPACT_AT=50000/" .team/config
 check "COMPACT_AT under 100k is refused" '! "$STUDIO" upgrade >/dev/null 2>&1'
 cd "$R" || exit 1
 check "status shows the merge" 'printf "%s" "$s" | grep -q "Merge ui"'
+
+echo "pull request flow (FLOW=pr)"
+P="$T/prflow"; mkdir -p "$P"; cd "$P" || exit 1
+git init -q -b main && echo x > f && git add f && git commit -qm init
+git init -q --bare "$T/origin.git" && git remote add origin "$T/origin.git" && git push -q origin main 2>/dev/null
+git remote set-head origin main
+check "init refuses an unknown flow" '! "$STUDIO" init --main main --port 4888 --approver Alex --flow sometimes >/dev/null 2>&1'
+CLAUDE_CODE_SESSION_ID=lead-1 "$STUDIO" init --main main --build "node -e 0" --dev "node -e 0" --port 4888 --approver Alex --flow pr >/dev/null
+check "init --flow pr: FLOW=pr, local gate off, dev server left to the user" 'grep -q "^FLOW='"'"'pr'"'"'" .team/config && grep -q "^LOCAL_GATE='"'"'off'"'"'" .team/config && grep -q "^MANAGE_DEV='"'"'no'"'"'" .team/config'
+check "init records the session that set up as the lead" '[ "$(cat .team/leads)" = lead-1 ]'
+git worktree add -q "$P/wt/ui" -b team-ui main; git worktree add -q "$P/wt/api" -b team-api main
+WP="$P/wt/ui"
+role_of() { STUDIO_SESSION="$1" "$STUDIO" role "$2"; }
+check "pr roles: a lead is a lead in the main folder and in a worktree" '[ "$(role_of lead-1 "$P")" = orchestrator ] && [ "$(role_of lead-1 "$WP")" = orchestrator ]'
+check "pr roles: any other session is an owner, even in the main folder" '[ "$(role_of someone "$P")" = owner ] && [ "$(role_of "" "$P")" = owner ]'
+check "pr roles: studio role reads the session id from the environment" '[ "$(cd "$P" && CLAUDE_CODE_SESSION_ID=lead-1 "$STUDIO" role)" = orchestrator ]'
+pushok() { ! SID=own-ui denied guard.sh "$WP" "$1"; }
+pushno() { SID=own-ui denied guard.sh "$WP" "$1"; }
+leadok() { ! SID=lead-1 denied guard.sh "$P" "$1"; }
+leadno() { SID=lead-1 denied guard.sh "$P" "$1"; }
+check "pr push: own branch by name, no go needed" 'pushok "git push -u origin team-ui" && pushok "git push origin team-ui:team-ui" && pushok "git push origin HEAD:team-ui" && pushok "git push --set-upstream origin team-ui 2>&1 | tail -3"'
+check "pr push: the lead pushes branches too, without a go" '[ ! -e .team/push-go ] && leadok "git push -u origin team-api"'
+check "pr push: a plain push to another branch is fine" 'pushok "git push origin team-api"'
+check "pr push: never main" 'pushno "git push origin main" && pushno "git push -u origin main" && leadno "git push origin main" && leadno "git push origin main:main"'
+check "pr push: never HEAD:main or a branch onto main" 'pushno "git push origin HEAD:main" && pushno "git push origin team-ui:main" && pushno "git push origin refs/heads/team-ui:refs/heads/main" && pushno "git push origin team-ui:refs/heads/main"'
+check "pr push: HEAD alone must name its branch" 'pushno "git push origin HEAD" && leadno "git push origin HEAD"'
+check "pr push: force only onto your own branch, only with lease" 'pushok "git push --force-with-lease origin team-ui" && pushok "git push origin +team-ui" && pushno "git push -f origin team-ui" && pushno "git push --force origin team-ui"'
+check "pr push: never force another branch or main" 'pushno "git push --force-with-lease origin team-api" && pushno "git push origin +team-api" && pushno "git push origin +team-ui:main" && pushno "git push --force-with-lease origin team-ui:main"'
+check "pr push: no --all, --mirror, --tags, --delete, tags" 'pushno "git push --all origin" && pushno "git push --mirror origin" && pushno "git push --tags origin" && pushno "git push origin --delete team-ui" && pushno "git push origin :team-ui" && pushno "git push origin v1:refs/tags/v1"'
+check "pr push: one plain refspec, on a known remote" 'pushno "git push" && pushno "git push origin" && pushno "git push origin team-ui main" && pushno "git push $T/origin.git team-ui" && pushno "git push origin \"*\"" && pushno "git push origin refs/heads/*:refs/heads/*" && pushno "git push origin \$B"'
+check "pr push: no git -C or -c tricks" 'pushno "git -C $P push origin main" && pushno "git -C $WP push origin team-ui" && pushno "git -c remote.origin.mirror=true push origin team-ui"'
+check "pr push: a second push in the same command is checked too" 'pushno "git push origin team-ui && git push origin main" && pushno "git push origin team-ui; git push origin HEAD:main"'
+check "pr push: a push hidden in bash -c or eval is refused" 'pushno "bash -c \"git push origin main\"" && pushno "eval '"'"'git push origin main'"'"'" && leadno "sh -c \"git push origin team-ui\""'
+check "pr push: a commit message that mentions push is fine" 'pushok "git commit -m \"fix push button\""'
+git -C "$P" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/team-ui
+check "pr push: never the remote's default branch, whatever its name" 'pushno "git push origin team-ui"'
+git -C "$P" remote set-head origin main
+check "pr main folder: git never changes it" 'leadno "git commit -m x" && leadno "git stash" && leadno "git reset --hard" && leadno "git add -A" && leadno "git checkout -- f" && leadno "git clean -fd" && leadno "git pull origin main"'
+check "pr main folder: no local merges, even quoted" 'leadno "git merge --no-ff team-ui -m \"Merge ui (Alex: \\\"sure\\\")\""'
+check "pr main folder: fast-forward updates and reads are fine" 'leadok "git pull --ff-only origin main" && leadok "git merge --ff-only origin/main" && leadok "git status" && leadok "git fetch origin"'
+check "pr main folder: an owner there is held to it too" 'SID=someone denied guard.sh "$P" "git commit -m x"'
+check "pr worktrees: owners commit and sync as usual" 'pushok "git commit -m x" && pushok "git merge main"'
+check "pr leads: only a lead changes the lead list" 'pushno "studio lead add own-ui" && pushno "echo own-ui >> $P/.team/leads" && leadok "studio lead add lead-2"'
+check "pr gh: owners open pull requests but never merge or approve" 'pushok "gh pr create --base main --head team-ui --fill" && pushno "gh pr merge 7 --merge" && SID=someone denied guard.sh "$P" "gh pr merge 7 --merge" && pushno "gh pr review 7 --approve" && pushno "gh repo sync"'
+check "pr gh: a lead's merge needs the approver's quote" 'leadno "gh pr merge 7 --merge" && leadok "gh pr merge 7 --merge --match-head-commit abc --subject \"Merge ui #7: x (Alex: \\\"sure\\\")\""'
+check "pr gh: never --admin or --auto" 'leadno "gh pr merge 7 --merge --admin --subject \"Merge ui #7 (Alex: \\\"sure\\\")\"" && leadno "gh pr merge 7 --auto --merge --subject \"Merge ui #7 (Alex: \\\"sure\\\")\""'
+check "pr gh: no approving, no merging or moving refs through the API" 'leadno "gh pr review 7 -a" && leadno "gh api -X PUT repos/o/r/pulls/7/merge" && leadno "gh api repos/o/r/merges -f base=main -f head=x" && leadno "gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc"'
+check "pr gh: reading refs through the API is fine" 'leadok "gh api repos/o/r/git/refs/heads/main"'
+sed -i "" "s/^APPROVAL=.*/APPROVAL='github'/" .team/config
+check "pr APPROVAL=github: an approved review is enough, no quote needed" 'leadok "gh pr merge 7 --merge --match-head-commit abc"'
+sed -i "" "s/^APPROVAL=.*/APPROVAL='quote'/" .team/config
+check "pr MANAGE_DEV=no: Studio never stops or kills the user's server" '! (CLAUDE_CODE_SESSION_ID=lead-1 "$STUDIO" dev restart >/dev/null 2>&1) && leadno "lsof -ti:4888 | xargs kill -9"'
+sed -i "" "s/^DEV_HOSTS=.*/DEV_HOSTS='localhost, dev.example.test'/" .team/config
+check "DEV_HOSTS: owners stay off the user's server on any of its hosts" 'SID=own-ui denied guard-url.sh "$WP" "http://dev.example.test:4888/app" url && SID=own-ui denied guard-url.sh "$WP" "localhost:4888" url'
+check "DEV_HOSTS: other ports, other hosts and leads are fine" '! SID=own-ui denied guard-url.sh "$WP" "http://dev.example.test:4990/" url && ! SID=own-ui denied guard-url.sh "$WP" "http://127.0.0.1:4888/" url && ! SID=lead-1 denied guard-url.sh "$P" "http://dev.example.test:4888/" url'
+
+# studio check reads the pull request through gh (a stand-in here)
+mkdir -p "$T/bin"
+cat > "$T/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+[ "$1 $2" = "pr view" ] && [ -f "$FAKE_PR" ] && { cat "$FAKE_PR"; exit 0; }
+[ "$1 $2" = "pr list" ] && { printf '12\tfeature-a\tAdd a thing\n15\tfix-b\tFix | the other\n'; exit 0; }
+echo "no pull requests found" >&2; exit 1
+EOF
+chmod +x "$T/bin/gh"
+export FAKE_PR="$T/pr.json"
+cd "$WP" && echo ui > ui.txt && git add ui.txt && git commit -qm "ui: thing"
+C=$(git rev-parse HEAD)
+pr() { # pr <head> <state> <review decision> <check-rollup json>
+  jq -n --arg h "$1" --arg s "$2" --arg d "$3" --argjson r "$4" \
+    '{number:7, url:"https://example.test/pull/7", state:$s, baseRefName:"main", headRefOid:$h, mergeable:"MERGEABLE", reviewDecision:$d, latestReviews:[], statusCheckRollup:$r}' > "$FAKE_PR"
+}
+pcheck() { PATH="$T/bin:$PATH" STUDIO_SESSION=own-ui "$STUDIO" check "$@"; }
+rm -f "$FAKE_PR"; out=$(pcheck); rc=$?
+check "pr check: no pull request is a fix-first" '[ $rc = 1 ] && printf "%s" "$out" | grep -q "no pull request for team-ui"'
+pr 0000000000000000000000000000000000000000 OPEN APPROVED '[]'; out=$(pcheck); rc=$?
+check "pr check: a pull request behind the commit says push" '[ $rc = 1 ] && printf "%s" "$out" | grep -q "Push the branch (git push origin team-ui)"'
+pr "$C" OPEN "" '[{"name":"build","status":"IN_PROGRESS","conclusion":""}]'; out=$(pcheck); rc=$?
+check "pr check: CI running and no review yet is WAITING" '[ $rc = 2 ] && printf "%s" "$out" | grep -q "CI still running on #7" && printf "%s" "$out" | grep -q "^WAITING — .*review approval"'
+pr "$C" OPEN APPROVED '[{"name":"build","status":"COMPLETED","conclusion":"FAILURE"},{"context":"lint","state":"SUCCESS"}]'; out=$(pcheck); rc=$?
+check "pr check: failed CI is a fix-first, by name" '[ $rc = 1 ] && printf "%s" "$out" | grep -q "CI failed on #7: build$"'
+pr "$C" OPEN CHANGES_REQUESTED '[{"name":"build","status":"COMPLETED","conclusion":"SUCCESS"}]'; out=$(pcheck); rc=$?
+check "pr check: requested changes are a fix-first" '[ $rc = 1 ] && printf "%s" "$out" | grep -q "the reviewer asked for changes on #7"'
+pr "$C" MERGED APPROVED '[]'; out=$(pcheck); rc=$?
+check "pr check: a closed or merged pull request isn't ready" '[ $rc = 1 ] && printf "%s" "$out" | grep -q "#7 is MERGED, not open"'
+pr "$C" OPEN APPROVED '[{"name":"build","status":"COMPLETED","conclusion":"SUCCESS"},{"context":"ci/x","state":"SUCCESS"}]'; out=$(pcheck); rc=$?
+check "pr check: green CI and an approved review is READY, with no local gate" '[ $rc = 0 ] && printf "%s" "$out" | grep -q "local gate off" && printf "%s" "$out" | grep -q "ok       CI green on #7 (2 check(s))" && printf "%s" "$out" | grep -q "^READY TO MERGE — .*gh pr merge 7 --match-head-commit $C"'
+out=$(cd "$P" && STUDIO_SESSION=lead-1 PATH="$T/bin:$PATH" "$STUDIO" check "$C"); rc=$?
+check "pr check: the lead gets the same verdict from the main folder" '[ $rc = 0 ] && printf "%s" "$out" | grep -q "^READY TO MERGE"'
+sed -i "" "s/^LOCAL_GATE=.*/LOCAL_GATE='on'/" "$P/.team/config"
+out=$(pcheck); rc=$?
+check "pr check: LOCAL_GATE=on still needs a local gate pass" '[ $rc = 1 ] && printf "%s" "$out" | grep -q "no gate pass for this exact code"'
+sed -i "" "s/^LOCAL_GATE=.*/LOCAL_GATE='off'/" "$P/.team/config"
+h=$(jq -n --arg d "$WP" '{cwd:$d, session_id:"own-ui", last_assistant_message:"DONE: audit written to docs/audit.md"}' | bash "$PLUGIN/scripts/done-check.sh")
+check "DONE with no sha (nothing to merge) passes quietly" '[ -z "$h" ]'
+(cd "$P" && PATH="$T/bin:$PATH" "$STUDIO" import-prs >/dev/null && PATH="$T/bin:$PATH" "$STUDIO" import-prs >/dev/null)
+check "import-prs adds each open pull request once" '[ "$(grep -c "^| pr-1[25] |" "$P/.team/tasks.md")" = 2 ] && grep -q "| pr-15 | #15 Fix / the other (fix-b) |" "$P/.team/tasks.md"'
+unset FAKE_PR
+
+# direct flow is unchanged: roles come from folders, owners never push, even their own branch
+sed -i "" "s/^FLOW=.*/FLOW='direct'/" "$P/.team/config"
+check "direct: a lead's session id doesn't matter, the folder does" '[ "$(role_of lead-1 "$WP")" = owner ] && [ "$(role_of nobody "$P")" = orchestrator ]'
+check "direct: owner push of its own branch is still blocked" 'SID=lead-1 denied guard.sh "$WP" "git push -u origin team-ui"'
+check "direct: studio check doesn't look for a pull request" '! (cd "$P" && "$STUDIO" check "$C") | grep -q "pull request"'
+check "direct: an owner never merges a pull request" 'denied guard.sh "$WP" "gh pr merge 7 --merge"'
+check "direct: a pull request merge needs a go, like a push, and uses it up" 'denied guard.sh "$P" "gh pr merge 7 --merge" && (cd "$P" && "$STUDIO" go '"'"'Alex: "yes"'"'"' >/dev/null) && ! denied guard.sh "$P" "gh pr merge 7 --merge" && [ ! -e "$P/.team/push-go" ]'
+check "direct: a push hidden in bash -c is refused, even with a go" '(cd "$P" && "$STUDIO" go '"'"'Alex: "yes"'"'"' >/dev/null) && denied guard.sh "$P" "bash -c \"git push origin main\""'
+check "direct: no approving and no API merges" 'denied guard.sh "$P" "gh pr review 7 --approve" && denied guard.sh "$P" "gh api -X PUT repos/o/r/pulls/7/merge"'
+rm -f "$P/.team/push-go"
+
+echo "security: .team/config is data, never code"
+X="$T/cfg"; mkdir -p "$X"; cd "$X" || exit 1
+git init -q -b main && echo x > f && git add f && git commit -qm init
+"$STUDIO" init --main main --port 4555 --approver "Sam O'Neil" >/dev/null
+check "a value with a quote reads back as written" '[ "$(. "$PLUGIN/scripts/config.sh"; read_config .team/config; printf "%s" "$APPROVER")" = "Sam O'"'"'Neil" ]'
+cat >> .team/config <<EOF
+PROJECT=\$(touch $T/pwn1)
+APPROVER=\`touch $T/pwn2\`
+DEV_PORT=4555; touch $T/pwn3
+touch $T/pwn4
+PATH=/nowhere
+MAIN_BRANCH="main"\$(touch $T/pwn5)
+EOF
+git worktree add -q "$X/wt" -b team-x main
+hook guard.sh "$X/wt" "git push origin main" >/dev/null; hook guard-url.sh "$X/wt" "http://localhost:4555/" url >/dev/null
+jq -n --arg d "$X" '{cwd:$d, session_id:"s"}' | bash "$PLUGIN/scripts/context.sh" record >/dev/null
+"$STUDIO" status >/dev/null 2>&1; "$STUDIO" log t "x" >/dev/null 2>&1
+check "commands in config values never run, in hooks or the helper" '! ls "$T"/pwn* >/dev/null 2>&1'
+check "values are taken literally" '[ "$(. "$PLUGIN/scripts/config.sh"; read_config .team/config; printf "%s" "$PROJECT")" = "\$(touch $T/pwn1)" ]'
+check "unknown keys are ignored (PATH stays as it was)" '[ "$(. "$PLUGIN/scripts/config.sh"; read_config .team/config; printf "%s" "$PATH")" = "$PATH" ]'
+
+echo "security: secrets are masked in printed logs"
+M="$T/mask"; mkdir -p "$M"; cd "$M" || exit 1
+git init -q -b main
+cat > build.js <<'EOF'
+console.log('API_KEY=sk_live_abc123'); console.log('Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload');
+console.log('password: hunter2'); console.log('commit ' + 'deadbeef'.repeat(5));
+console.log('aws ' + 'AKIAxyz0123456789ABCDEFghijklmnopqrstuvw'); console.log('src/components/very/long/path/that/is/just/a/path.js');
+process.exit(1)
+EOF
+git add -A && git commit -qm init
+"$STUDIO" init --main main --build "node build.js" --port 4556 --approver Alex >/dev/null
+out=$("$STUDIO" gate 2>&1)
+check "gate output hides KEY=, Bearer, password:, long hex and base64-like runs" '! printf "%s" "$out" | grep -Eq "sk_live|eyJhbG|hunter2|deadbeefdeadbeef|AKIAxyz" && printf "%s" "$out" | grep -q "API_KEY=\*\*\*"'
+check "ordinary paths are left readable" 'printf "%s" "$out" | grep -q "src/components/very/long/path/that/is/just/a/path.js"'
+check "the raw log keeps the real text locally" 'grep -q hunter2 .team/logs/gate-*-build.log'
+
+echo "compaction can be turned off"
+sed -i "" "s/^COMPACT_AT=.*/COMPACT_AT=off/" .team/config
+"$STUDIO" upgrade >/dev/null
+check "COMPACT_AT=off removes Studio's window" '[ "$(jq -r ".env.CLAUDE_CODE_AUTO_COMPACT_WINDOW // \"none\"" .claude/settings.local.json)" = none ]'
+echo '{"type":"assistant","message":{"usage":{"input_tokens":4,"cache_read_input_tokens":300000}}}' > "$T/big.jsonl"
+n=$(jq -n --arg d "$M" --arg t "$T/big.jsonl" '{cwd:$d, transcript_path:$t, session_id:"s9"}' | bash "$PLUGIN/scripts/context.sh" nudge)
+check "COMPACT_AT=off: no compaction reminders" '[ -z "$n" ]'
+cd "$R" || exit 1
 
 echo
 echo "$PASS passed, $FAIL failed"
