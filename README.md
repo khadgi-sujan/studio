@@ -44,19 +44,19 @@ The guards only act in projects where `/team setup` has run. Everywhere else, St
 
 The guards prevent accidents; they can't stop a determined session. A session could still record a go you never gave, so the rules in the skill do the rest.
 
-## Keeping usage down (everything stays on Opus)
+## Keeping usage down
 
-- **Owners start at medium effort.** Most owner work is routine (tests first, a small change, the gate), and medium handles it. Security and review owners start at high, since a miss there is expensive. An owner moves up to high only when it starts slipping (failed gates or review bouncing its work), and the orchestrator tells you when it does. (On one real project, nine owners all at the default high effort used credits fast.)
+- **Owners start at medium effort.** Most owner work is routine (tests first, a small change, the gate), and medium handles it. Security and review owners start at high, since a miss there is expensive. An owner moves up to high only when it starts slipping (failed gates or review bouncing its work), and the orchestrator tells you when it does.
 - **Owners report only when done or blocked.** A note that only says "still running" no longer wakes the orchestrator for nothing.
 - **No double testing.** When an owner passes the build and tests on exactly the code being merged, the merge reuses that result. Before a push, it always re-runs.
 - **One gate per batch.** Several merges are checked together.
 - **One check before every merge.** `studio check <sha>` says in one line whether a piece of work is ready: built and tested on that exact code, carrying the newest test pins a reviewer asked for, reviewed, typecheck clean, and not already merged. When an owner reports DONE on something that isn't, Studio sends it back before the orchestrator ever sees it.
 - **One task list.** `.team/tasks.md` shows who's doing what and what waits on what ("merge checkout waits on cart's API step and a security re-pin"). `studio status` shows what's ready and what's blocked.
-- **Sessions compact in place when they get big.** At 270k tokens, the orchestrator and every owner summarize their own conversation and carry on in the same session. No new sessions, so the sidebar stays nested and nothing depends on the app letting one session start another. (On one real project, the orchestrator reached 516k. On another, handing off instead made six core owners and two orchestrators in one day.) Before that happens, Studio reminds the session to put everything on the board and in its handoff note. The summary is told what to keep: your open questions word for word, your approvals quoted, and who's working on what. After compacting, the session re-reads the board before doing anything. You can type `/compact` in any session to do it sooner.
+- **Sessions compact in place when they get big.** At 270k tokens, the orchestrator and every owner summarize their own conversation and carry on in the same session. No new sessions, so the sidebar stays nested and nothing depends on the app letting one session start another. Before that happens, Studio reminds the session to put everything on the board and in its handoff note. The summary is told what to keep: your open questions word for word, your approvals quoted, and who's working on what. After compacting, the session re-reads the board before doing anything. You can type `/compact` in any session to do it sooner.
 - **Quiet owners retire.** An owner whose area is done, or that has been idle for days, writes a handoff note, so a fresh one can pick up later. Owners never retire just for being big.
-- **The board stays short.** It keeps the last 40 log lines; older ones move to `.team/log-archive.md`. (One real project's board grew to 740 KB, and every session re-read it before every task.)
+- **The board stays short.** It keeps the last 40 log lines; older ones move to `.team/log-archive.md`.
 
-On a typical setup, a brand-new session already starts at around 115k tokens because of all the tools and plugins, so the limit is set well above that. It applies to this project only: it lives in the project's `.claude/settings.local.json`, which is never committed. To change it, edit `COMPACT_AT` in `.team/config` and have the orchestrator run `studio upgrade`.
+With many tools and plugins installed, a new session can already start around 115k tokens, so the limit is set well above that. It applies to this project only: it lives in the project's `.claude/settings.local.json`, which is never committed. To change it, edit `COMPACT_AT` in `.team/config` and have the orchestrator run `studio upgrade`.
 
 ### Projects set up with an older Studio
 In the orchestrator, type `/team upgrade`. It runs `studio upgrade` (swaps `HANDOFF_AFTER` for `COMPACT_AT` and sets the window), tells working owners about the change, and fixes their briefs. Update the plugin first (below).
@@ -73,19 +73,23 @@ In the orchestrator, type `/team upgrade`. It runs `studio upgrade` (swaps `HAND
 
 Studio uses the desktop app's real side sessions and cross-session messages. In the terminal version of Claude Code, `/team add` stops and says so. The terminal fallback isn't built yet; `skills/team/add.md` notes where it would go.
 
-## Installing (only with the user's OK)
+## Installing
 
-This folder is also a one-plugin marketplace:
+This repo is also a one-plugin marketplace:
 
 ```bash
-claude plugin marketplace add ~/Projects/studio
+claude plugin marketplace add khadgi-sujan/studio
 claude plugin install studio@studio-local
 ```
 
-After changing this folder, update the installed copy:
+To update later:
 
 ```bash
 claude plugin marketplace update studio-local && claude plugin update studio@studio-local
 ```
 
-To try it for one session without installing anything: `claude --plugin-dir ~/Projects/studio`.
+To try it for one session without installing anything, clone the repo and run `claude --plugin-dir <path to the clone>`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

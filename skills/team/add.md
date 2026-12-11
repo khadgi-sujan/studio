@@ -34,7 +34,7 @@ Before the call, write a bold title line and one sentence. Then call `start_sess
 - `prompt`: the full brief text
 - `background`: two or three sentences on what the project is and that this is one owner in a Studio team. Don't paste the whole board, since the owner reads it itself.
 
-The model stays Opus (inherited). Don't pass `model`.
+The model is inherited from the orchestrator. Don't pass `model`.
 
 **Set its effort level.** Once the check below shows the owner running, call `set_session_effort` (load it with ToolSearch `select:mcp__ccd_session_mgmt__set_session_effort` if it's deferred) with its session id:
 - `medium` for a building owner (most areas).

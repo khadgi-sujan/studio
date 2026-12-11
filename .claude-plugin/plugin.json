@@ -2,6 +2,16 @@
   "name": "studio",
   "version": "0.3.1",
   "description": "Run a project like a small studio: one orchestrator session, owner sessions in their own worktrees, a private team board in .team/, gated merges, and pushes only on your explicit go.",
-  "author": { "name": "Sujan" },
-  "keywords": ["orchestrator", "worktrees", "team", "sessions"]
+  "author": {
+    "name": "Sujan"
+  },
+  "keywords": [
+    "orchestrator",
+    "worktrees",
+    "team",
+    "sessions"
+  ],
+  "license": "MIT",
+  "homepage": "https://github.com/khadgi-sujan/studio",
+  "repository": "https://github.com/khadgi-sujan/studio"
 }

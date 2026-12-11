@@ -3,7 +3,7 @@
   "owner": {
     "name": "Sujan"
   },
-  "description": "Personal Claude Code plugins",
+  "description": "Studio: run a project with Claude as a small team of sessions.",
   "plugins": [
     {
       "name": "studio",
